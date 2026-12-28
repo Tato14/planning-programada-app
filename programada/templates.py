@@ -1,232 +1,166 @@
-"""Plantilla del fitxer d'entrada setmanal (buida o amb dades).
+"""Les dues plantilles: el quadre de Gestió TD i la cobertura que omple cada centre.
 
-Pestanyes: Instruccions, Configuració, Radiòlegs, Demanda, Absències. Inclou
-desplegables (activitats, franges, àmbit, codis d'absència, radiòlegs). A Absències
-el nom s'escriu (o es tria) a cada fila en lloc d'enllaçar-lo per fórmula: així,
-si algú reordena o insereix files a Radiòlegs, les absències no canvien de persona.
-"""
+El quadre té les mateixes columnes que ja fa servir Gestió TD per a l'activitat fixa i l'extra; les
+premisses que abans eren text (rodes, protocol·lització, opcions 1-2-3, cardio...) passen a files de
+les pestanyes Centres i Regles. Les dues plantilles porten desplegables per evitar els errors que
+s'han vist a les cobertures reals."""
 from __future__ import annotations
 
 import datetime as dt
-from typing import Optional
 
 import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
+from openpyxl.styles import Alignment, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from .normalize import WEEKDAY_SHORT, FRANGES, AMBITS, fmt_date
+from .config_io import _PARAM_LABELS
+from .model import RULE_KINDS, Params
+from .writer import Font, HEAD, HEAD_FONT, NOTE, TITLE, align
 
-DEFAULT_ACTIVITIES = ['RM Neuro', 'RM Body', 'RM MSK', 'RM Cardio', 'RM Miscel·lània',
-                      'TC Neuro', 'TC Body', 'TC MSK', 'TC Cardio', 'TC Miscel·lània']
-
-TITLE = Font(bold=True, size=14, color='1F4E79')
-NOTE = Font(italic=True, size=9, color='595959')
-HEAD_FILL = PatternFill('solid', fgColor='1F4E79')
-HEAD_FONT = Font(bold=True, color='FFFFFF')
-GROUP_FILL = PatternFill('solid', fgColor='DDEBF7')
-GROUP_FONT = Font(bold=True, color='1F4E79')
-INPUT_FILL = PatternFill('solid', fgColor='FFFDE7')
-THIN = Side(style='thin', color='BFBFBF')
-BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-WRAP = Alignment(wrap_text=True, vertical='top')
-
-PROFILE_HEADERS = ['Radiòleg', 'Correu', 'Actiu aquesta setmana', 'Mínim setmanal', 'Màxim setmanal',
-                   'Centres on pot informar', 'Dies sense activitat', 'Observacions']
-DEMAND_HEADERS = ['Centre', 'Data', 'Franja', 'Agenda / equip', 'Activitat', 'Exploracions', 'Àmbit',
-                  'Radiòleg fix', 'Observacions']
-HEADER_ROW = 4
-FIRST = HEADER_ROW + 1
-CFG = "'Configuració'"
-RAD = "'Radiòlegs'"
-
-
-def _title(ws, text: str, note: str, width_cols: int):
-    ws['A1'] = text
-    ws['A1'].font = TITLE
-    ws['A2'] = note
-    ws['A2'].font = NOTE
-    ws['A2'].alignment = Alignment(wrap_text=True, vertical='top')
-    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max(2, width_cols))
-    ws.row_dimensions[2].height = 42
+CENTRE_COLS = ['Centre prioritari'] + [f'{i}a prioritat' for i in range(2, 7)]
+FIXED = ['Radiòleg', 'Correu', 'Sistema/òrgan', 'Modalitat', 'Estudis fixos setmanals'] + CENTRE_COLS[:4] + ['Observacions']
+EXTRA = ['Actiu', 'Radiòleg', 'Correu', 'Sistema/òrgan', 'Modalitat', 'Estudis mitjana setmanal', 'Estudis màxims setmanals'] + CENTRE_COLS + ['Observacions']
+CENTRES = ['Centre', 'Altres noms', 'Entrada', "S'assigna per", 'Tipus de programació', 'Protocol·lització prèvia', "Dies d'avís", 'Només la roda',
+           'Rotació (setmanes)', 'Compta per', 'Modalitat', 'Especialitat', 'Hi fan activitat fixa', 'Hi fan activitat extra', 'Observacions']
+RULES = ['Tipus', 'Centre', 'Modalitat', 'Òrgan', 'Sala', 'Franja', 'Dia', 'Radiòlegs (en ordre)', 'Valor', 'Observacions']
+ABSENCES = ['Radiòleg', 'Codi', 'Des de', 'Fins a', 'Observacions']
+COVERAGE = ['Centre', 'Data', 'Franja', 'Sala', 'Modalitat', 'Òrgan o sistema', 'Exploracions', 'Complexitat', 'Observacions', 'Radiòleg fix']
+PARAM_NOTES = {
+    'margin': "Quan una agenda no hi cap del tot, es permet passar-se aquest percentatge en lloc de partir-la.",
+    'min_chunk': 'A la plataforma, el RIS i RM3, cap lot més petit.',
+    'weight_low': 'Multiplicador de càrrega. 1 = compta igual que qualsevol altra.',
+    'weight_normal': '', 'weight_high': 'P. ex. 1,5 si una agenda complexa costa un 50% més.',
+    'outside_roster': 'Només quan a la roda hi ha menys de quatre candidats. Surten marcats.',
+    'fill_fixed': "Sí: si algú no omple els fixos als seus centres, el que fa en altres centres compta com a fixa fins al seu quadre. No: compta com a extra.",
+    'time_limit_s': 'Per setmana. Normalment en calen menys.',
+    'reply_to': 'On han de respondre els radiòlegs.', 'signature': ''}
+GUIDE = [
+    ('Activitat fixa', "Una fila per radiòleg amb quadre setmanal: quants estudis fixos fa i a quins centres, per ordre. Es pot posar un rang (30-50)."),
+    ('Activitat extra', "Una fila per radiòleg: la mitjana i el màxim setmanals que pot assumir, i els centres per ordre de prioritat. Es poden separar per modalitat (TC 20; RM 10). Actiu = No el treu del repartiment."),
+    ('Centres', "Per on entren les peticions, si s'assigna per agendes o per exploracions, si cal protocol·litzar abans, cada quant roten les agendes i qui hi fa activitat fixa i extra."),
+    ('Regles', "Les excepcions, una per fila. Exclusiu: només aquests radiòlegs. Ordre: opció 1, 2, 3. Fix: sempre aquest radiòleg. Primer: rep l'extra abans que els altres, fins al nombre d'estudis de Valor (en blanc, la seva mitjana). Compta: l'agenda val N estudis (Valor) per a ell o ella."),
+    ('Absències', "Un període per fila (V vacances, B baixa, C congrés, A absència, M mig dia). Redueixen la capacitat de la setmana en proporció."),
+    ('Paràmetres', "Marge, lot mínim, pes de la complexitat i dades dels correus."),
+]
 
 
-def _header(ws, headers: list, row: int = HEADER_ROW, start_col: int = 1):
-    for j, h in enumerate(headers):
-        c = ws.cell(row=row, column=start_col + j, value=h)
-        c.font = HEAD_FONT
-        c.fill = HEAD_FILL
-        c.alignment = Alignment(wrap_text=True, vertical='center', horizontal='center')
-        c.border = BOX
-    ws.row_dimensions[row].height = 32
+def _sheet(wb, name: str, note: str, headers: list, rows: list, widths: dict, blank: int = 40):
+    ws = wb.create_sheet(name)
+    ws['A1'] = note
+    ws['A1'].font = NOTE
+    for j, h in enumerate(headers, start=1):
+        c = ws.cell(3, j, h)
+        c.fill, c.font, c.alignment = HEAD, HEAD_FONT, Alignment(wrap_text=True, vertical='center')
+        ws.column_dimensions[get_column_letter(j)].width = widths.get(h, 14)
+    ws.row_dimensions[3].height = 32
+    for i, r in enumerate(rows, start=4):
+        for j, v in enumerate(r, start=1):
+            c = ws.cell(i, j, None if v == '' else v)
+            c.font, c.alignment = Font(), align(v, len(str(v)) > 30)
+            if isinstance(v, dt.date):
+                c.number_format = 'dd/mm/yyyy'
+    ws.freeze_panes = 'B4'
+    return ws, 3 + len(rows) + blank
 
 
-def _dv(ws, formula: str, rng: str, title: str, msg: str, strict: bool = True, kind: str = 'list'):
-    dv = DataValidation(type=kind, formula1=formula, allow_blank=True, showErrorMessage=strict,
-                        errorTitle=title, error=msg[:220], showInputMessage=True, promptTitle=title, prompt=msg[:250])
-    if kind != 'list':
-        dv.operator = 'greaterThanOrEqual'
+def _choices(ws, headers: list, header: str, last: int, values, strict: bool = True):
+    """Desplegable en una columna: llista de valors o rang d'un altre full."""
+    f = values if isinstance(values, str) else '"' + ','.join(values) + '"'
+    dv = DataValidation(type='list', formula1=f, allow_blank=True, showErrorMessage=strict,
+                        errorTitle=header, error='Tria un valor de la llista.')
+    c = get_column_letter(headers.index(header) + 1)
+    dv.add(f"{c}4:{c}{last}")
     ws.add_data_validation(dv)
-    dv.add(rng)
-    return dv
 
 
-def build_input(path: str, week: Optional[dt.date] = None, holidays: Optional[list] = None,
-                params: Optional[dict] = None, radiologists: Optional[list] = None,
-                activities: Optional[list] = None, demand: Optional[list] = None,
-                absences: Optional[dict] = None, blank_rows: int = 80) -> str:
-    """radiologists: [{'Radiòleg', 'Correu', 'Actiu aquesta setmana', 'Mínim setmanal', 'Màxim setmanal',
-    'Centres on pot informar', 'Dies sense activitat', 'Observacions', 'competències': {activitat: 'S'|'P'}}]
-    demand: [{capçalera de DEMAND_HEADERS: valor}]   absences: {nom: {dia_setmana (0-6): codi}}"""
-    activities = list(activities or DEFAULT_ACTIVITIES)
-    radiologists = radiologists or []
-    demand = demand or []
-    absences = absences or {}
-    params = params or {}
+YESNO, MODS = ('Sí', 'No'), ('TC', 'RM', 'TC-RM')
+EXAMPLES = [
+    ['Hospital Exemple', dt.date(2027, 1, 11), 'Tarda', 'RM1', 'RM', 'Neuro', 12, 'Normal', 'Una fila per agenda: sala i franja.', ''],
+    ['Hospital Exemple', dt.date(2027, 1, 11), 'Nit', 'RM2', 'RM', 'Neuro/Múscul', 16, 'Normal', "Agenda miscel·lània: els òrgans, separats amb una barra.", ''],
+    ['Hospital Exemple', dt.date(2027, 1, 13), 'Matí', 'TC1', 'TC', 'Body', 24, 'Alta', 'Complexitat alta: oncològics de control.', ''],
+    ['Hospital Exemple', dt.date(2027, 1, 16), 'Tot el dia', 'RM1', 'RM', 'Body/Cardio', 14, 'Alta', 'Cap de setmana, un sol torn llarg.', ''],
+    ['RIS Exemple', dt.date(2027, 1, 11), '', '', 'TC', 'Body', 60, 'Normal', 'Per volum: una fila per setmana, amb la data del dilluns.', ''],
+]
+ORGANS = ('Neuro', 'Body', 'Múscul', 'Cardio', 'Mama', 'Pròstata', 'Neuro/Body', 'Neuro/Múscul', 'Body/Múscul', 'Neuro/Body/Múscul', 'Body/Cardio')
+SHIFTS = ('Matí', 'Tarda', 'Nit', 'Tot el dia')
+
+
+def config_workbook(data: dict = None) -> openpyxl.Workbook:
+    """Quadre de Gestió TD. data: {'fixed', 'extra', 'centres', 'rules', 'absences': files; 'params': {clau: valor}}."""
+    data = data or {}
     wb = openpyxl.Workbook()
-
-    # ------------------------------------------------------------ Instruccions
     ws = wb.active
     ws.title = 'Instruccions'
-    ws['A1'] = "Entrada setmanal · assignació d'activitat programada TD"
+    ws['A1'] = "Quadre d'activitat programada de Telediagnòstic"
     ws['A1'].font = TITLE
-    lines = [
-        ('Una vegada', "Omple la pestanya Radiòlegs: una fila per radiòleg. Només cal tocar-la quan hi ha canvis (alta, baixa, canvi de contracte o de preferències)."),
-        ('Cada setmana', "Fes una còpia del fitxer, canvia la setmana i els festius a Configuració, omple Demanda i Absències, i puja'l a l'app."),
-        ('Mínim i Màxim', "En exploracions per setmana completa. Mínim = obligació contractual (0 si no en té). Màxim = el que pot fer. Si no vol extra, Màxim = Mínim. Els contractes que només cobreixen guàrdies tenen Màxim 0."),
-        ('Activitats', "Una columna per activitat. S = la fa · P = la fa i la prefereix · buit = no la fa. Per afegir una activitat, afegeix una columna al final amb el nom (p. ex. 'RM Mama')."),
-        ('Actiu aquesta setmana', "Sí o buit = participa. No = queda fora aquesta setmana sense esborrar la fila. Un valor que no s'entén es tracta com a No i surt un avís."),
-        ('Centres', "Centres on pot informar (accés al HIS). Buit o 'Tots' = tots. Si n'hi ha, separa'ls amb comes i escriu-los com surten a la Demanda (n'hi ha prou amb el nom curt: 'Bellvitge')."),
-        ('Dies sense activitat', "Per a contractes parcials amb dies fixos (p. ex. 'Dj, Dv'). No redueixen el Màxim: serveixen per saber quins dies hi és (ingressats) i per comptar bé les absències."),
-        ('Demanda', "Una fila per agenda (centre, dia i franja) o per volum de la setmana (sense data). L'activitat ha de ser una de les columnes de Radiòlegs."),
-        ('Àmbit', "Ingressat o Mixt si l'agenda té pacients ingressats: termini de 24 h, només s'assigna a qui treballa aquell dia."),
-        ('Radiòleg fix', "Només si hi ha un pacte. Si en són diversos, separa'ls amb punt i coma (la coma ja és dins de 'Cognoms, Nom'). Si el fix no treballa el dia del bloc, es busca substitut (queda marcat); en caps de setmana i festius el pacte es manté."),
-        ('Absències', "Una fila per radiòleg amb alguna absència la setmana: V vacances · B baixa · C congrés/formació · A altra absència · G guàrdia en una altra institució · M mig dia · X guàrdia ja assignada (informatiu). Cada setmana, buida les files de la setmana anterior."),
-        ("Com s'assigna", "1) Cobrir la demanda (primer la que té ingressats) · 2) Respectar el radiòleg fix · 3) Omplir l'obligació de cadascú · 4) Repartir l'extra en proporció a la capacitat declarada, fins a l'ocupació objectiu · 5) No partir agendes sense necessitat · 6) Activitat preferida."),
-    ]
-    for i, (k, v) in enumerate(lines, start=3):
-        ws.cell(row=i, column=1, value=k).font = Font(bold=True, color='1F4E79')
-        c = ws.cell(row=i, column=2, value=v)
-        c.alignment = WRAP
-        ws.row_dimensions[i].height = 44
-    ws.column_dimensions['A'].width = 22
-    ws.column_dimensions['B'].width = 110
+    ws['A2'] = "S'omple un cop i es manté quan hi ha canvis. L'eina també llegeix les pestanyes «Actividad fija IA» i «Actividad extra IA» tal com les té ara Gestió TD."
+    ws['A2'].font = NOTE
+    for i, (a, b) in enumerate(GUIDE, start=4):
+        ws.cell(i, 1, a).font = Font(bold=True)
+        ws.cell(i, 2, b).font = Font()
+        ws.cell(i, 1).alignment = ws.cell(i, 2).alignment = Alignment(wrap_text=True, vertical='top')
+    ws.column_dimensions['A'].width, ws.column_dimensions['B'].width = 18, 110
+    ws.sheet_view.showGridLines = False
+    wide = {'Radiòleg': 28, 'Correu': 30, 'Sistema/òrgan': 14, 'Observacions': 50, 'Centre': 20, 'Altres noms': 24, 'Hi fan activitat fixa': 42,
+            'Hi fan activitat extra': 48, 'Radiòlegs (en ordre)': 40, **{c: 17 for c in CENTRE_COLS}}
+    names = "'Centres'!$A$4:$A$60"
+    ws, last = _sheet(wb, 'Activitat fixa', "Estudis fixos de cada setmana i centres per ordre de prioritat.", FIXED, data.get('fixed', []), wide)
+    _choices(ws, FIXED, 'Modalitat', last, MODS, strict=False)
+    for c in CENTRE_COLS[:4]:
+        _choices(ws, FIXED, c, last, names, strict=False)
+    ws, last = _sheet(wb, 'Activitat extra', "Mitjana i màxim setmanals que cadascú pot assumir, a més de la fixa.", EXTRA, data.get('extra', []), wide)
+    _choices(ws, EXTRA, 'Actiu', last, YESNO)
+    _choices(ws, EXTRA, 'Modalitat', last, MODS, strict=False)
+    for c in CENTRE_COLS:
+        _choices(ws, EXTRA, c, last, names, strict=False)
+    ws, last = _sheet(wb, 'Centres', "Una fila per centre. A les dues rodes, noms per ordre separats amb punt i coma.", CENTRES, data.get('centres', []), wide, 20)
+    _choices(ws, CENTRES, 'Entrada', last, ('SAP', 'RIS', 'Plataforma'), strict=False)
+    _choices(ws, CENTRES, "S'assigna per", last, ('Agendes', 'Exploracions'))
+    _choices(ws, CENTRES, 'Tipus de programació', last, ('Fixa', 'Extra', 'Fixa i extra'))
+    _choices(ws, CENTRES, 'Protocol·lització prèvia', last, YESNO)
+    _choices(ws, CENTRES, 'Només la roda', last, YESNO)
+    _choices(ws, CENTRES, 'Compta per', last, ('Exploracions', 'Pacients'))
+    ws, last = _sheet(wb, 'Regles', "Les excepcions, una per fila. Una columna en blanc vol dir qualsevol.", RULES, data.get('rules', []), wide, 20)
+    _choices(ws, RULES, 'Tipus', last, RULE_KINDS)
+    _choices(ws, RULES, 'Centre', last, names, strict=False)
+    _choices(ws, RULES, 'Modalitat', last, ('TC', 'RM'))
+    _choices(ws, RULES, 'Òrgan', last, ORGANS[:6])
+    _choices(ws, RULES, 'Franja', last, SHIFTS)
+    _choices(ws, RULES, 'Dia', last, ('Dilluns', 'Dimarts', 'Dimecres', 'Dijous', 'Divendres', 'Dissabte', 'Diumenge', 'Cap de setmana'))
+    ws, last = _sheet(wb, 'Absències', "Un període per fila.", ABSENCES, data.get('absences', []), wide)
+    _choices(ws, ABSENCES, 'Codi', last, ('V', 'B', 'C', 'A', 'M'))
+    base, given = Params(), data.get('params', {})
+    rows = []
+    for k, label in _PARAM_LABELS.items():
+        v = given.get(k, getattr(base, k))
+        rows.append([label, round(v * 100) if k == 'margin' else ('Sí' if v else 'No') if isinstance(v, bool) else v, PARAM_NOTES[k]])
+    _sheet(wb, 'Paràmetres', "Es poden canviar a l'app per a una prova concreta.", ['Paràmetre', 'Valor', 'Notes'], rows,
+           {'Paràmetre': 46, 'Valor': 34, 'Notes': 90}, 0)
+    return wb
 
-    # ----------------------------------------------------------- Configuració
-    ws = wb.create_sheet('Configuració')
-    _title(ws, 'Configuració de la setmana', "Cada setmana només cal canviar la data del dilluns i els festius. La resta són paràmetres de l'assignació (valors per defecte recomanats).", 3)
-    _header(ws, ['Paràmetre', 'Valor', 'Notes'])
-    cfg_rows = [
-        ('Setmana (dilluns)', week, "Data del dilluns de la setmana que es planifica (dd/mm/aaaa)."),
-        ('Festius', ', '.join(fmt_date(d) for d in (holidays or [])), "dd/mm/aaaa separats per comes. Només compten els d'aquesta setmana."),
-        ('Dies laborables', params.get('Dies laborables', 'Dl-Dv'), 'Dies en què es treballa programada.'),
-        ("Ocupació objectiu de l'extra (%)", params.get('Ocupació objectiu', 80), "Si algú declara 50 d'extra, se n'hi proposen fins a 40 abans de passar del 80%."),
-        ('Mida mínima de lot (exploracions)', params.get('Mida mínima de lot', 5), "Si es divideix una agenda, cap part per sota d'aquesta mida."),
-        ('Màxim de radiòlegs per bloc', params.get('Màxim de radiòlegs per bloc', 4), ''),
-        ('Cost de dividir un bloc (exploracions equivalents)', params.get('Cost de dividir', 20), 'Com més alt, menys es divideixen les agendes.'),
-        ('Temps màxim de càlcul (s)', params.get('Temps màxim de càlcul', 20), 'Normalment n\'hi ha prou amb 20.'),
-    ]
-    for i, (k, v, n) in enumerate(cfg_rows, start=FIRST):
-        ws.cell(row=i, column=1, value=k).border = BOX
-        c = ws.cell(row=i, column=2, value=v)
-        c.fill = INPUT_FILL
-        c.border = BOX
-        if i == FIRST:
-            c.number_format = 'dd/mm/yyyy'
-        ws.cell(row=i, column=3, value=n).font = NOTE
-    ws.column_dimensions['A'].width = 48
-    ws.column_dimensions['B'].width = 26
-    ws.column_dimensions['C'].width = 80
-    _dv(ws, '0', f"B{FIRST}", 'Setmana', 'Data del dilluns (dd/mm/aaaa).', kind='date')
 
-    # -------------------------------------------------------------- Radiòlegs
-    ws = wb.create_sheet('Radiòlegs')
-    acts_first = len(PROFILE_HEADERS) + 1
-    last_col = acts_first + len(activities) - 1
-    _title(ws, 'Radiòlegs i preferències', "Una fila per radiòleg. Mínim i Màxim en exploracions per setmana completa. Activitats: S = la fa, P = la fa i la prefereix, buit = no la fa.", last_col)
-    ws.cell(row=3, column=1, value='Perfil').font = GROUP_FONT
-    ws.cell(row=3, column=1).fill = GROUP_FILL
-    ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=len(PROFILE_HEADERS))
-    ws.cell(row=3, column=acts_first, value='Activitats: S = la fa · P = la fa i la prefereix').font = GROUP_FONT
-    ws.cell(row=3, column=acts_first).fill = GROUP_FILL
-    ws.merge_cells(start_row=3, start_column=acts_first, end_row=3, end_column=max(acts_first, last_col))
-    _header(ws, PROFILE_HEADERS + activities)
-    n_rows = max(blank_rows, len(radiologists) + 20)
-    for i, r in enumerate(radiologists):
-        row = FIRST + i
-        for j, h in enumerate(PROFILE_HEADERS, start=1):
-            ws.cell(row=row, column=j, value=r.get(h))
-        comps = r.get('competències', {})
-        for j, a in enumerate(activities):
-            v = comps.get(a)
-            if v:
-                ws.cell(row=row, column=acts_first + j, value=v).alignment = Alignment(horizontal='center')
-    widths = [24, 28, 12, 10, 10, 30, 14, 26]
-    for j, w in enumerate(widths, start=1):
-        ws.column_dimensions[get_column_letter(j)].width = w
-    for j in range(acts_first, last_col + 1):
-        ws.column_dimensions[get_column_letter(j)].width = 11
-    end_row = FIRST + n_rows - 1
-    _dv(ws, '"Sí,No"', f"C{FIRST}:C{end_row}", 'Actiu', 'Sí o No (buit = Sí).')
-    _dv(ws, '0', f"D{FIRST}:E{end_row}", 'Capacitat', 'Exploracions per setmana (número ≥ 0).', kind='decimal')
-    _dv(ws, '"S,P"', f"{get_column_letter(acts_first)}{FIRST}:{get_column_letter(last_col + 12)}{end_row}",
-        'Competència', 'S = la fa · P = la fa i la prefereix · buit = no la fa.')
-    ws.freeze_panes = ws.cell(row=FIRST, column=2)
-
-    # ---------------------------------------------------------------- Demanda
-    ws = wb.create_sheet('Demanda')
-    _title(ws, 'Demanda de la setmana', "Una fila per agenda (centre, dia i franja) o per volum de la setmana (sense data). Activitat: una de les columnes de Radiòlegs. Radiòleg fix: només si hi ha un pacte.", len(DEMAND_HEADERS))
-    _header(ws, DEMAND_HEADERS)
-    for i, d in enumerate(demand):
-        row = FIRST + i
-        for j, h in enumerate(DEMAND_HEADERS, start=1):
-            c = ws.cell(row=row, column=j, value=d.get(h))
-            if isinstance(d.get(h), dt.date):
-                c.number_format = 'dd/mm/yyyy'
-    for j, w in enumerate([24, 12, 10, 18, 18, 12, 12, 24, 30], start=1):
-        ws.column_dimensions[get_column_letter(j)].width = w
-    d_end = FIRST + max(blank_rows * 2, len(demand) + 40) - 1
-    for r in range(FIRST, d_end + 1):
-        ws.cell(row=r, column=2).number_format = 'dd/mm/yyyy'
-    dv = _dv(ws, f"{CFG}!$B${FIRST}", f"B{FIRST}:B{d_end}", 'Data', "Una data de la setmana planificada (cal el dilluns a Configuració), o buit si és volum de tota la setmana.", kind='date')
-    dv.operator = 'between'
-    dv.formula2 = f"{CFG}!$B${FIRST}+6"
-    _dv(ws, '"' + ','.join(FRANGES) + '"', f"C{FIRST}:C{d_end}", 'Franja', 'Matí, Tarda, Nit o Tot el dia.')
-    act_rng = f"{RAD}!${get_column_letter(acts_first)}${HEADER_ROW}:${get_column_letter(last_col + 12)}${HEADER_ROW}"
-    _dv(ws, act_rng, f"E{FIRST}:E{d_end}", 'Activitat', "Ha de ser una de les columnes d'activitat de la pestanya Radiòlegs.")
-    dvn = _dv(ws, '0', f"F{FIRST}:F{d_end}", 'Exploracions', 'Nombre enter d\'exploracions (> 0).', kind='whole')
-    dvn.operator = 'greaterThan'
-    _dv(ws, '"' + ','.join(AMBITS) + '"', f"G{FIRST}:G{d_end}", 'Àmbit', 'Ambulatori (o buit), Ingressat o Mixt.')
-    _dv(ws, f"{RAD}!$A${FIRST}:$A${end_row}", f"H{FIRST}:H{d_end}", 'Radiòleg fix',
-        "Només si hi ha un pacte. Diversos: separa'ls amb punt i coma.", strict=False)
-    ws.freeze_panes = ws.cell(row=FIRST, column=1)
-
-    # -------------------------------------------------------------- Absències
-    ws = wb.create_sheet('Absències')
-    _title(ws, 'Absències de la setmana', "Només els radiòlegs que tenen alguna absència (desplegable amb els noms de Radiòlegs). V vacances · B baixa · C congrés/formació · A altra absència · G guàrdia en una altra institució · M mig dia · X guàrdia ja assignada (informatiu).", 9)
-    for d in range(7):
-        c = ws.cell(row=3, column=2 + d, value=f'=IF({CFG}!$B${FIRST}="","",{CFG}!$B${FIRST}+{d})')
-        c.number_format = 'dd/mm'
-        c.font = NOTE
-        c.alignment = Alignment(horizontal='center')
-    _header(ws, ['Radiòleg'] + WEEKDAY_SHORT + ['Observacions'])
-    row = FIRST
-    for name, days in absences.items():
-        ws.cell(row=row, column=1, value=name)
-        for wd, code in days.items():
-            ws.cell(row=row, column=2 + wd, value=code).alignment = Alignment(horizontal='center')
-        row += 1
-    a_end = FIRST + max(blank_rows, len(absences) + 20) - 1
-    ws.column_dimensions['A'].width = 26
-    for j in range(2, 9):
-        ws.column_dimensions[get_column_letter(j)].width = 7
-    ws.column_dimensions['I'].width = 30
-    _dv(ws, f"{RAD}!$A${FIRST}:$A${end_row}", f"A{FIRST}:A{a_end}", 'Radiòleg',
-        'Tria el radiòleg de la llista (els noms de la pestanya Radiòlegs).', strict=False)
-    _dv(ws, '"V,B,C,A,G,M,X"', f"B{FIRST}:H{a_end}", 'Absència',
-        'V vacances · B baixa · C congrés/formació · A altra · G guàrdia fora · M mig dia · X guàrdia assignada.')
-    ws.freeze_panes = ws.cell(row=FIRST, column=2)
-
-    wb.active = 1
-    wb.save(path)
-    return path
+def coverage_workbook(rows: list = None, title: str = '') -> openpyxl.Workbook:
+    """Plantilla comuna de cobertura: una fila per agenda."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    note = title or "Una fila per agenda. Si el centre va per volum (plataforma, RIS), una fila per setmana o per mes, amb la data del dilluns o el nom del mes."
+    ws, last = _sheet(wb, 'Cobertura', note, COVERAGE, rows or [],
+                      {'Centre': 20, 'Data': 13, 'Sala': 14, 'Òrgan o sistema': 20, 'Exploracions': 13, 'Observacions': 44, 'Radiòleg fix': 26}, 300)
+    _choices(ws, COVERAGE, 'Franja', last, SHIFTS)
+    _choices(ws, COVERAGE, 'Modalitat', last, ('TC', 'RM'))
+    _choices(ws, COVERAGE, 'Òrgan o sistema', last, ORGANS, strict=False)
+    _choices(ws, COVERAGE, 'Complexitat', last, ('Baixa', 'Normal', 'Alta'))
+    n = DataValidation(type='whole', operator='between', formula1='1', formula2='500', allow_blank=True, errorTitle='Exploracions',
+                       error="Només el nombre d'exploracions. Els comentaris, a Observacions.")
+    c = get_column_letter(COVERAGE.index('Exploracions') + 1)
+    n.add(f"{c}4:{c}{last}")
+    ws.add_data_validation(n)
+    td = get_column_letter(COVERAGE.index('Radiòleg fix') + 1)
+    ws[f"{td}3"].fill = PatternFill('solid', fgColor='BF8F00')
+    ws[f"{td}2"] = 'Només Gestió TD'
+    ws[f"{td}2"].font = NOTE
+    for r in range(4, last + 1):
+        ws.cell(r, 2).number_format = 'dd/mm/yyyy'
+    _sheet(wb, 'Exemple', "Com s'omple. Aquest full no es llegeix.", COVERAGE, EXAMPLES,
+           {'Centre': 20, 'Data': 13, 'Sala': 14, 'Òrgan o sistema': 20, 'Exploracions': 13, 'Observacions': 60, 'Radiòleg fix': 26})
+    return wb

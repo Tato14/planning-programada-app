@@ -1,10 +1,12 @@
-"""Assignació d'activitat programada TD: interfície Streamlit d'una pàgina."""
+"""Activitat programada TD: interfície d'una pàgina (Streamlit)."""
 from __future__ import annotations
 
 import copy
+import datetime as dt
+import html
+import io
 import os
 import sys
-import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -17,24 +19,32 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from programada import __version__  # noqa: E402
-from programada.io_input import load_entrada  # noqa: E402
-from programada.planner import plan  # noqa: E402
-from programada.writer import write_plan, assignment_rows, radiologist_rows  # noqa: E402
-from programada.templates import build_input  # noqa: E402
-from programada.demo import build_demo_input  # noqa: E402
-from programada.normalize import week_label, week_code, WEEKDAY_SHORT  # noqa: E402
-from programada.model import ERROR, AVIS, INFO, Params  # noqa: E402
-from programada.availability import build_radweeks  # noqa: E402
+from programada.config_io import load_config  # noqa: E402
+from programada.coverage_io import load_coverage, weekly_blocks  # noqa: E402
+from programada.demo import demo_config, demo_coverages  # noqa: E402
+from programada.emails import build_zip, messages  # noqa: E402
+from programada.engine import make_plan  # noqa: E402
+from programada.model import AVIS, ERROR, INFO, Params  # noqa: E402
+from programada.normalize import WEEKDAY_LONG, iso_label, monday_of  # noqa: E402
+from programada.proposal import (DECISIONS, EDITABLE, EXPLAIN, PENDENT, changed_blocks, continue_from, decide, proposal_rows,  # noqa: E402
+                                 read_proposal)
+from programada.templates import config_workbook, coverage_workbook  # noqa: E402
+from programada.validator import check, failures  # noqa: E402
+from programada.writer import (CAL, CENTRE_HEADERS, all_warnings, calendar, centre_rows, radiologist_rows, short_name, totals,  # noqa: E402
+                               write_plan)
+
+XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+NEW, REVIEW = 'Fer una proposta', 'Validar una proposta revisada a l’Excel'
+PALETTE = {'light': {'Fixa': '#2a78d6', 'Extra': '#eb6834', 'ink': '#3d3d3a', 'surface': '#ffffff'},
+           'dark': {'Fixa': '#3987e5', 'Extra': '#d95926', 'ink': '#c3c2b7', 'surface': '#0e1117'}}
 
 st.set_page_config(page_title='Activitat programada TD', page_icon='🗓️', layout='wide')
 
-# Paleta validada (categòrica, slots 1-2) i gris de context; variants per a mode fosc
-PALETTE = {'light': {'oblig': '#2a78d6', 'extra': '#eb6834', 'free': '#c3c2b7', 'surface': '#ffffff'},
-           'dark': {'oblig': '#3987e5', 'extra': '#d95926', 'free': '#5f5e57', 'surface': '#0e1117'}}
 
+# --------------------------------------------------------------------------- Utilitats
 
 def _secret(name, default=None):
-    """Secret de Streamlit (Cloud) o, si no n'hi ha, variable d'entorn (Docker)."""
+    """Secret de Streamlit o, si no n'hi ha, variable d'entorn (Docker)."""
     try:
         v = st.secrets.get(name)
         if v:
@@ -59,281 +69,408 @@ def _gate():
     st.stop()
 
 
-def _theme() -> dict:
-    try:
-        return PALETTE.get(st.context.theme.type or 'light', PALETTE['light'])
-    except Exception:
-        return PALETTE['light']
+def _book_bytes(wb) -> bytes:
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 @st.cache_data(show_spinner=False)
-def _template_bytes() -> bytes:
-    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
-        path = f.name
-    build_input(path)
-    data = Path(path).read_bytes()
-    os.unlink(path)
-    return data
+def _templates() -> tuple:
+    return _book_bytes(config_workbook()), _book_bytes(coverage_workbook())
 
 
 @st.cache_data(show_spinner=False)
-def _demo_bytes() -> bytes:
-    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
-        path = f.name
-    build_demo_input(path)
-    data = Path(path).read_bytes()
-    os.unlink(path)
-    return data
+def _demo() -> tuple:
+    return demo_config(), demo_coverages()
 
 
-@st.cache_data(show_spinner=False, max_entries=8)
-def _load(data: bytes, name: str):
-    """(entrada, None) o (None, missatge d'error) si el fitxer no es pot obrir com a Excel."""
-    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
-        f.write(data)
-        path = f.name
+@st.cache_data(show_spinner='Llegint els fitxers...', max_entries=6)
+def _read(config: tuple, coverages: tuple):
+    """(quadre, cobertures, error). El quadre es llegeix sempre amb les seves cobertures perquè s'hi afegeixen els centres nous."""
     try:
-        return load_entrada(path, display_name=name), None
-    except Exception as e:          # fitxer corrupte, protegit amb contrasenya, no és un .xlsx...
-        return None, f"No es pot llegir '{name}' com a Excel ({type(e).__name__}). Comprova que sigui un .xlsx desat amb Excel i sense contrasenya."
-    finally:
-        os.unlink(path)
+        cfg = load_config(io.BytesIO(config[1]), config[0])
+    except Exception as e:
+        return None, None, f"No es pot llegir '{config[0]}' com a Excel ({type(e).__name__}). Comprova que sigui un .xlsx sense contrasenya."
+    return cfg, load_coverage([(data, name) for name, data in coverages], cfg), None
 
 
-def _plan_bytes(res) -> bytes:
-    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
-        path = f.name
-    write_plan(res, path)
-    data = Path(path).read_bytes()
-    os.unlink(path)
-    return data
+def _plan_bytes(plan, checks, files=None) -> bytes:
+    buf = io.BytesIO()                                      # a la memòria: l'app no escriu res al disc
+    write_plan(plan, buf, checks, files)
+    return buf.getvalue()
 
 
-def _fmt_date(d) -> str:
-    return d.strftime('%d/%m/%Y') if d is not None and not pd.isna(d) else ''
+def _height(n: int, top: int = 640) -> int:
+    return min(36 * (n + 1) + 4, top)
 
 
-def _fmt_pct(v) -> str:
-    return '' if v is None or pd.isna(v) else f"{v * 100:.0f}%"
+def _code(plan) -> str:
+    a, b = min(plan.weeks), max(plan.weeks) + dt.timedelta(days=6)
+    return f"{a:%Y%m%d}-{b:%Y%m%d}"
 
 
-def _height(n: int) -> int:
-    return min(36 * (n + 1) + 4, 720)
-
-
-def _warnings_table(ws: list, title: str, expanded: bool = False):
-    order = {ERROR: 0, AVIS: 1, INFO: 2}
-    errs = sum(1 for w in ws if w.level == ERROR)
-    avis = sum(1 for w in ws if w.level == AVIS)
-    infos = sum(1 for w in ws if w.level == INFO)
-    with st.expander(f"{title}: {errs} errors · {avis} avisos · {infos} informatius", expanded=expanded or bool(errs)):
-        if not ws:
+def _warnings_box(ws: list, title: str, expanded: bool = False):
+    count = {lv: sum(1 for w in ws if w.level == lv) for lv in (ERROR, AVIS, INFO)}
+    with st.expander(f"{title}: {count[ERROR]} errors, {count[AVIS]} avisos, {count[INFO]} notes", expanded=expanded or bool(count[ERROR])):
+        if ws:
+            st.dataframe(pd.DataFrame([w.as_row() for w in ws]), hide_index=True, width='stretch', height=_height(len(ws), 420))
+        else:
             st.write('Cap avís.')
-            return
-        rows = [w.as_row() for w in sorted(ws, key=lambda w: order.get(w.level, 3))]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch')
 
 
-def _capacity_chart(res):
+# --------------------------------------------------------------------------- Vistes
+
+def _metrics(plan):
+    t = totals(plan)
+    cols = st.columns(6)
+    pct = f"{t['coverage'] * 100:.1f}%".replace('.', ',') if t['coverage'] is not None else '-'
+    for c, (label, value, hint) in zip(cols, (
+            ('Estudis', t['demand'], 'Exploracions de les setmanes triades.'),
+            ('Assignats', t['assigned'], f"Cobertura del {pct}"),
+            ('Pendents', t['pending'], 'Sense radiòleg: el motiu és a la pestanya Pendents.'),
+            ("D'activitat fixa", t['fixed'], 'Dins del quadre setmanal de cadascú.'),
+            ("D'activitat extra", t['extra'], 'Per sobre dels fixos, en proporció a la mitjana declarada.'),
+            ('Radiòlegs', t['rads'], 'Amb activitat assignada.'))):
+        c.metric(label, value, help=hint)
+
+
+def _load_chart(plan):
     import altair as alt
-    pal = _theme()
-    per = defaultdict(lambda: [0, 0])
-    for a in res.assignments:
-        per[a.radiologist_key][0] += a.oblig_exams
-        per[a.radiologist_key][1] += a.extra_exams
-    rows = []
-    for k, rw in sorted(res.radweeks.items(), key=lambda kv: kv[1].radiologist.name):
-        ob, ex = per[k]
-        if rw.cap <= 0 and ob + ex == 0:
-            continue
-        free = max(0.0, rw.cap - ob - ex)
-        occ = f"{(ob + ex) / rw.cap * 100:.0f}%" if rw.cap else '-'
-        for tram, v, o in (('Dins obligació', ob, 0), ('Extra', ex, 1), ('Capacitat lliure', round(free, 1), 2)):
-            rows.append({'Radiòleg': rw.radiologist.name, 'Tram': tram, 'Exploracions': v, 'ordre': o,
-                         'Capacitat': round(rw.cap, 1), 'Ocupació': occ})
+    try:
+        pal = PALETTE.get(st.context.theme.type or 'light', PALETTE['light'])
+    except Exception:
+        pal = PALETTE['light']
+    acc = defaultdict(lambda: [0.0, 0.0])
+    for a in plan.assignments:
+        acc[a.name][0] += a.load - a.extra
+        acc[a.name][1] += a.extra
+    by_name = {r.name: r for r in plan.config.radiologists.values()}
+    rows, refs = [], []
+    for name in sorted(acc):
+        r = by_name.get(name)
+        ref = sum((r.fixed_max + r.extra_mean) * (1 - plan.config.absent_fraction(r.key, w)) for w in plan.weeks) if r else None
+        for i, kind in enumerate(('Fixa', 'Extra')):
+            rows.append({'Radiòleg': name, 'Tipus': kind, 'Estudis': round(acc[name][i], 1), 'ordre': i,
+                         'Fixos més mitjana': round(ref, 1) if ref is not None else None})
+        if ref:
+            refs.append({'Radiòleg': name, 'Fixos més mitjana': round(ref, 1)})
     if not rows:
-        return None
-    df = pd.DataFrame(rows)
-    return alt.Chart(df).mark_bar(cornerRadiusEnd=4, stroke=pal['surface'], strokeWidth=2).encode(
-        y=alt.Y('Radiòleg:N', sort=None, title=None, scale=alt.Scale(paddingInner=0.3),
-                axis=alt.Axis(labelOverlap=False, labelLimit=220, labelFontSize=12)),
-        x=alt.X('sum(Exploracions):Q', title='Exploracions de la setmana', stack='zero'),
-        color=alt.Color('Tram:N', scale=alt.Scale(domain=['Dins obligació', 'Extra', 'Capacitat lliure'],
-                                                  range=[pal['oblig'], pal['extra'], pal['free']]),
-                        legend=alt.Legend(orient='top', title=None)),
-        order=alt.Order('ordre:Q'),
-        tooltip=['Radiòleg', 'Tram', alt.Tooltip('Exploracions:Q', format='.0f'),
-                 alt.Tooltip('Capacitat:Q', format='.1f'), 'Ocupació'],
-    ).properties(height=alt.Step(26))
+        return
+    y = alt.Y('Radiòleg:N', sort=None, title=None, scale=alt.Scale(paddingInner=0.35), axis=alt.Axis(labelLimit=230, labelOverlap=False))
+    bars = alt.Chart(pd.DataFrame(rows)).mark_bar(cornerRadiusEnd=4, stroke=pal['surface'], strokeWidth=2).encode(
+        y=y, x=alt.X('sum(Estudis):Q', title='Estudis', stack='zero'),
+        color=alt.Color('Tipus:N', scale=alt.Scale(domain=['Fixa', 'Extra'], range=[pal['Fixa'], pal['Extra']]), legend=alt.Legend(orient='top', title=None)),
+        order='ordre:Q', tooltip=['Radiòleg', 'Tipus', 'Estudis', 'Fixos més mitjana'])
+    ticks = alt.Chart(pd.DataFrame(refs)).mark_tick(color=pal['ink'], thickness=2, size=16).encode(
+        y=y, x='Fixos més mitjana:Q', tooltip=['Radiòleg', 'Fixos més mitjana'])
+    st.altair_chart((bars + ticks).properties(height=alt.Step(24)), use_container_width=True)
+    st.caption('La ratlla vertical és el que cadascú pot assumir: els estudis fixos més la mitjana d’extra, amb les absències descomptades.')
 
 
-def _params_form(base):
-    """Paràmetres de la pestanya Configuració, editables per a aquest càlcul (mateixos rangs que la lectura)."""
-    L = Params.LIMITS
-    p = copy.deepcopy(base).clamp()
-    with st.sidebar.expander('Paràmetres de l\'assignació', expanded=False):
-        st.caption('Valors de la pestanya Configuració. Els canvis només valen per a aquest càlcul.')
-        lo, hi = L['target_utilisation']
-        p.target_utilisation = st.slider("Ocupació objectiu de l'extra (%)", int(lo * 100), int(hi * 100),
-                                         int(round(p.target_utilisation * 100)), 5) / 100
-        lo, hi = L['min_chunk']
-        p.min_chunk = int(st.number_input('Mida mínima de lot (exploracions)', lo, hi, int(p.min_chunk)))
-        lo, hi = L['max_rads_per_block']
-        p.max_rads_per_block = int(st.number_input('Màxim de radiòlegs per bloc', lo, hi, int(p.max_rads_per_block)))
-        lo, hi = L['split_cost_exams']
-        p.split_cost_exams = float(st.number_input('Cost de dividir un bloc', float(lo), float(hi), float(p.split_cost_exams), 5.0,
-                                                   help='En exploracions equivalents. Com més alt, menys es divideixen les agendes.'))
-        lo, hi = L['time_limit_s']
-        p.time_limit_s = float(st.number_input('Temps màxim de càlcul (s)', float(lo), float(hi), float(p.time_limit_s), 5.0))
+def _calendar_html(plan, centre: str) -> str:
+    order, names, franges, cells = calendar(plan, centre)
+    e = html.escape
+    base = 'border:1px solid #7f7f7f;padding:3px 6px;text-align:center;color:#1a1a19;'
+    out = ["<div style='overflow-x:auto'><table style='border-collapse:collapse;font-size:12px;min-width:900px'>"]
+    for w in sorted({k[0] for k in cells}):
+        cols = [(wd, order[wd] or [None]) for wd in range(7)]
+        out.append('<tr>' + f"<td style='{base}background:#fff;text-align:left'></td>" + ''.join(
+            f"<td colspan='{len(rs)}' style='{base}background:#fff'>{WEEKDAY_LONG[wd].upper()}</td>" for wd, rs in cols) + '</tr>')
+        out.append('<tr>' + f"<td style='{base}background:#fff;text-align:left'><b>SETMANA</b></td>" + ''.join(
+            f"<td colspan='{len(rs)}' style='{base}background:#ffc000'>{w + dt.timedelta(days=wd):%d/%m}</td>" for wd, rs in cols) + '</tr>')
+        out.append('<tr>' + f"<td style='{base}background:#fff;text-align:left'>MÀQUINA</td>" + ''.join(
+            f"<td style='{base}background:#fff'>{e(names.get(r, '')) if r is not None else ''}</td>" for wd, rs in cols for r in rs) + '</tr>')
+        for f in franges:
+            row = [f"<td style='{base}background:#{CAL[f]};text-align:left'>{e((f or 'Sense franja').upper())}</td>"]
+            for wd, rs in cols:
+                for r in rs:
+                    parts = []
+                    for b, asg, miss in cells.get((w, wd, r, f), []):
+                        what = e(b.organ_label() or b.mod)
+                        parts += [f"<b>{e(short_name(a.name))}</b><br>{what} · {a.n}" for a in asg]
+                        if miss:
+                            parts.append(f"<b style='color:#c00000'>PENDENT</b><br>{what} · {miss}")
+                    row.append(f"<td style='{base}background:#{CAL[f]};min-width:92px'>{'<br>'.join(parts)}</td>")
+            out.append('<tr>' + ''.join(row) + '</tr>')
+        out.append("<tr><td style='height:10px;border:none'></td></tr>")
+    return ''.join(out) + '</table></div>'
+
+
+def _calendar_tab(plan):
+    names = {b.centre: (b.centre_name, b.divisible) for b in plan.blocks}
+    pick = st.selectbox('Centre', sorted(names, key=lambda k: (names[k][1], names[k][0])), format_func=lambda k: names[k][0], key='cal_centre')
+    if not names[pick][1]:
+        st.markdown(_calendar_html(plan, pick), unsafe_allow_html=True)
+        return
+    bm, acc = plan.blocks_by_id(), defaultdict(int)
+    for a in plan.assignments:
+        b = bm[a.block_id]
+        if b.centre == pick:
+            acc[a.name, f"{b.mod} {b.organ_label()}".strip(), b.week] += a.n
+    rows = defaultdict(dict)
+    for (name, what, w), n in acc.items():
+        rows[name, what][f"Setmana {iso_label(w)}"] = n
+    df = pd.DataFrame([{'Radiòleg': k[0], 'Activitat': k[1], **{f"Setmana {iso_label(w)}": v.get(f"Setmana {iso_label(w)}", 0) for w in plan.weeks}}
+                       for k, v in sorted(rows.items())])
+    st.caption('Aquest centre es reparteix per nombre d’estudis i setmana.')
+    st.dataframe(df, hide_index=True, width='stretch', height=_height(len(df)))
+
+
+def _pending_tab(plan):
+    if not plan.pendings:
+        st.write('Tota l’activitat té radiòleg.')
+    bm = plan.blocks_by_id()
+    for p in plan.pendings:
+        st.markdown(f"**{bm[p.block_id].label()}** · {p.n} estudis (ref. {p.block_id})")
+        st.markdown('\n'.join([f"- {r[:1].upper()}{r[1:]}." for r in p.reasons]
+                              + ([f"- Candidats: {'; '.join(p.candidates)}."] if p.candidates else [])))
+
+
+def _tables_tab(plan):
+    _load_chart(plan)
+    headers, rows = radiologist_rows(plan)
+    df = pd.DataFrame(rows, columns=headers)
+    df['Extra sobre la mitjana'] = [f"{v * 100:.0f}%" if v is not None else '' for v in (r[-2] for r in rows)]
+    df['Fixos per setmana'] = [f"{v:g}" if isinstance(v, float) else v or '' for v in (r[3] for r in rows)]
+    st.dataframe(df.fillna(0), hide_index=True, width='stretch', height=_height(len(df)))
+    st.dataframe(pd.DataFrame(centre_rows(plan), columns=CENTRE_HEADERS).fillna(0), hide_index=True, width='stretch')
+
+
+# --------------------------------------------------------------------------- Edició de la proposta
+
+SHOWN = ['Ref', 'Setmana', 'Centre', 'Dia', 'Franja', 'Sala', 'Activitat', 'Estudis', 'Radiòleg proposat', 'Tipus'] + EDITABLE + EXPLAIN
+CHOICES = ('Decisió', 'Radiòleg final', 'Comparteix amb')
+BLANK = '—'                                                # els desplegables buits ensenyarien 'None'
+
+
+def _editor(plan) -> list:
+    """Taula editable. Els canvis es guarden a part (per fila), de manera que es pot filtrar sense perdre'ls."""
+    ss = st.session_state
+    rows, edits = proposal_rows(plan), ss.setdefault('edits', {})
+    c = st.columns([2, 2, 1])
+    centre = c[0].selectbox('Centre', ['Tots'] + sorted({r['Centre'] for r in rows}), key='ed_centre')
+    week = c[1].selectbox('Setmana', ['Totes'] + list(dict.fromkeys(r['Setmana'] for r in rows)), key='ed_week')
+    only = c[2].checkbox('Només pendents', key='ed_only')
+    view = [i for i, r in enumerate(rows) if centre in ('Tots', r['Centre']) and week in ('Totes', r['Setmana']) and (not only or r['Estat'] == PENDENT)]
+    key = f"ed_{ss['run']}_{centre}_{week}_{only}"
+    if ss.get('ed_key') != key:                             # en canviar de filtre es parteix dels canvis ja fets
+        ss['ed_key'] = key
+        blank = lambda d: {h: (BLANK if h in CHOICES else '') if v is None else v for h, v in d.items()}
+        shown = [h for h in SHOWN if h != 'Setmana' or len(plan.weeks) > 1]
+        ss['ed_base'] = pd.DataFrame([blank({**rows[i], 'Activitat': f"{rows[i]['Modalitat']} {rows[i]['Òrgan o sistema']}".strip(), **edits.get(i, {})})
+                                      for i in view], index=view, columns=shown)
+    names = sorted((r.name for r in plan.config.radiologists.values()), key=str.lower)
+    names += sorted({n for r in plan.config.rules for n in r.names if n not in names})
+    cc = st.column_config
+    edited = st.data_editor(
+        ss['ed_base'], key=key, hide_index=True, width='stretch', height=_height(len(view)), disabled=[h for h in SHOWN if h not in EDITABLE],
+        column_config={'Decisió': cc.SelectboxColumn(options=[BLANK] + list(DECISIONS), width=95, help='En blanc: conforme. Rebutja: queda pendent. Treu: no la fa TD.'),
+                       'Radiòleg final': cc.SelectboxColumn(options=[BLANK] + names, width='medium', help='Només si vols canviar el proposat o donar una pendent a algú.'),
+                       'Comparteix amb': cc.SelectboxColumn(options=[BLANK] + names, width='medium', help='Un segon radiòleg per a la mateixa agenda.'),
+                       "Estudis de l'altre": cc.TextColumn(validate=r'^\d{0,3}$', help='Quants en fa el segon. En blanc: la meitat.'),
+                       'Activitat': cc.TextColumn(width=135), 'Tipus': cc.TextColumn(width=125), 'Comentari': cc.TextColumn(width='medium'), 'Motiu': cc.TextColumn(width='large'), 'Avisos': cc.TextColumn(width='large')})
+    for i in view:
+        now = {h: (None if pd.isna(edited.at[i, h]) or edited.at[i, h] in ('', BLANK) else edited.at[i, h]) for h in EDITABLE}
+        if any(v is not None for v in now.values()):
+            edits[i] = now
+        else:
+            edits.pop(i, None)
+    touched = [i for i, v in edits.items() if any(v[h] is not None for h in EDITABLE if h != 'Comentari')]
+    st.caption(f"{len(view)} files. {len(touched)} amb canvis." if touched else f"{len(view)} files. Sense canvis: tot és conforme.")
+    return [{**r, **edits.get(i, {})} for i, r in enumerate(rows)]
+
+
+# --------------------------------------------------------------------------- Resultats
+
+def _show(plan, checks, extra_warnings=()):
+    pend, ws = sum(p.n for p in plan.pendings), all_warnings(plan, list(checks) + list(extra_warnings))
+    t = st.tabs(['Per radiòleg', 'Calendari per centre', f'Pendents ({pend})', f'Avisos ({sum(1 for w in ws if w.level != INFO)})'])
+    with t[0]:
+        _tables_tab(plan)
+    with t[1]:
+        _calendar_tab(plan)
+    with t[2]:
+        _pending_tab(plan)
+    with t[3]:
+        _warnings_box(ws, 'Tots els avisos', expanded=True)
+
+
+def _final(plan, checks, files=None):
+    """Assignació validada: canvis que cal revisar i descàrregues."""
+    bad = [w for w in checks if w.level in (ERROR, AVIS)]
+    if bad:
+        st.warning(f"Els canvis se salten {len(bad)} regles o límits. Es respecten, però convé mirar-s'ho.")
+        st.dataframe(pd.DataFrame([w.as_row() for w in bad]).drop(columns=['Categoria', 'Suggeriment']), hide_index=True, width='stretch')
+    else:
+        st.success('Assignació validada: cap regla incomplerta.')
+    ms = messages(plan)
+    lost = [m.name for m in ms if not m.to]
+    c = st.columns(2)
+    c[0].download_button('Assignació validada (Excel)', _plan_bytes(plan, checks, files), f"Assignacio_{_code(plan)}.xlsx", mime=XLSX, type='primary', width='stretch',
+                         help='És també el punt de partida de la setmana següent.')
+    c[1].download_button(f'Correus als radiòlegs ({len(ms)}, .zip)', build_zip(plan), f"Correus_{_code(plan)}.zip", mime='application/zip', width='stretch',
+                         help='Esborranys per obrir amb l’Outlook i una taula per a Power Automate. L’eina no envia res.')
+    if lost:
+        st.caption(f"Sense adreça al quadre: {'; '.join(lost)}.")
+    with st.expander('Veure els correus'):
+        pick = st.selectbox('Radiòleg', range(len(ms)), format_func=lambda i: ms[i].name, key='mail_pick') if ms else None
+        if pick is not None:
+            st.text(f"Assumpte: {ms[pick].subject}\n\n{ms[pick].text}")
+
+
+def _params_form(base: Params) -> Params:
+    p, L = copy.deepcopy(base).clamp(), Params.LIMITS
+    with st.sidebar.expander('Paràmetres'):
+        st.caption('Els del quadre. Aquí es poden canviar només per a una prova.')
+        p.margin = st.slider('Marge sobre el màxim setmanal (%)', 0, 100, int(round(p.margin * 100)), 5, help='Per no partir una agenda.') / 100
+        p.min_chunk = int(st.number_input('Lot mínim (exploracions)', *L['min_chunk'], int(p.min_chunk)))
+        for k, label in (('weight_low', 'Pes de la complexitat baixa'), ('weight_normal', 'Pes de la normal'), ('weight_high', "Pes de l'alta")):
+            setattr(p, k, float(st.number_input(label, *L[k], float(getattr(p, k)), 0.1)))
+        p.outside_roster = st.checkbox('Proposar radiòlegs de fora de la roda', p.outside_roster, help='Només si a la roda hi ha menys de quatre candidats.')
+        p.fill_fixed = st.checkbox('Completar els fixos amb altres centres', p.fill_fixed,
+                                   help='Si algú no omple els fixos als seus centres, el que fa en altres centres compta com a fixa fins al seu quadre.')
+        p.time_limit_s = float(st.number_input('Temps màxim per setmana (s)', *L['time_limit_s'], float(p.time_limit_s), 5.0))
     return p
 
 
-def _same_params(a, b) -> bool:
-    """Compara per valor: després d'un desplegament les classes poden ser objectes diferents."""
-    fields = ('target_utilisation', 'min_chunk', 'max_rads_per_block', 'split_cost_exams', 'time_limit_s',
-              'working_days', 'holidays', 'seed')
-    return all(getattr(a, f, None) == getattr(b, f, None) for f in fields)
+# --------------------------------------------------------------------------- Pàgina
+
+def _new_proposal(config, coverages, previous):
+    cfg, cov, error = _read(config, coverages)
+    if error:
+        st.error(error)
+        return
+    if any(w.level == ERROR for w in cfg.warnings) or not cov.rows:
+        st.error('No es pot planificar: falten radiòlegs al quadre o cap cobertura té files amb exploracions.')
+        _warnings_box(cfg.warnings + cov.warnings, 'Lectura dels fitxers', True)
+        return
+    prev = None
+    if previous:
+        try:
+            prev = read_proposal(io.BytesIO(previous[1]), cfg, previous[0])
+        except Exception as e:
+            st.error(f"'{previous[0]}': {e}")
+            return
+    params = _params_form(cfg.params)
+    weeks = cov.weeks()
+    n = pd.DataFrame(cov.files, columns=['Fitxer', 'Full', 'Files', 'Format'])
+    with st.expander(f"Dades llegides: {len(cov.files)} fulls, {len({r.centre for r in cov.rows})} centres, {len(cfg.radiologists)} radiòlegs al quadre"):
+        st.dataframe(n, hide_index=True, width='stretch')
+    _warnings_box(all_warnings_of(cfg, cov), 'Lectura dels fitxers')
+    done = set(prev.weeks) if prev else set()
+    todo = [w for w in weeks if w >= monday_of(dt.date.today()) and w not in done] or [w for w in weeks if w not in done] or weeks
+    c = st.columns([3, 2])
+    chosen = c[0].multiselect('Setmanes per planificar', weeks, default=todo[:1], format_func=lambda w: f"{iso_label(w)}/{w.year}",
+                              help='Normalment, la setmana següent. També es poden planificar totes les del mes de cop.')
+    respect = c[1].checkbox('Respectar el radiòleg que ja ve escrit a la cobertura', True, help='Columna Radiòleg fix: agendes pactades amb algú.')
+    if prev:
+        st.caption(f"Es parteix de {previous[0]}. Setmanes: {', '.join(iso_label(w) for w in prev.weeks)}. Assignacions: {len(prev.assignments)}. Blocs pendents: {len(prev.pendings)}.")
+    sig = (config[0], len(config[1]), tuple((n_, len(d)) for n_, d in coverages), previous[0] if previous else '', tuple(chosen), respect,
+           tuple(sorted(vars(params).items())))
+    ss = st.session_state
+    if st.button('Proposar l’assignació', type='primary', disabled=not chosen):
+        cfg = copy.deepcopy(cfg)
+        cfg.params = params
+        blocks, memory, notes = continue_from(prev, cfg, weekly_blocks(cov, cfg, chosen, respect), sorted(chosen))
+        bar = st.progress(0.0, 'Calculant...')
+        plan = make_plan(cfg, chosen, blocks, cov.warnings + notes, memory,
+                         progress=lambda i, k: bar.progress(i / k, f"Setmana {i} de {k}"))
+        bar.empty()
+        ss.update(plan=plan, checks=check(plan), files=cov.files, sig=sig, run=ss.get('run', 0) + 1, edits={}, ed_key=None, final=None)
+    plan = ss.get('plan')
+    if plan is None:
+        return
+    if ss['sig'] != sig:
+        st.info('Has canviat les dades, les setmanes o els paràmetres. Es mostra la proposta anterior: torna a prémer «Proposar l’assignació».')
+    st.divider()
+    _metrics(plan)
+    if failures(ss['checks']):
+        st.error('La comprovació de regles ha trobat incompliments a la proposta: vegeu Avisos i no la feu servir.')
+    st.subheader('Proposta')
+    st.markdown('Revisa-la aquí o a l’Excel. En blanc vol dir conforme; per canviar algú, tria’l a **Radiòleg final**.')
+    rows = _editor(plan)
+    c = st.columns(2)
+    if c[0].button('Validar i preparar els correus', type='primary', width='stretch'):
+        final = decide(plan, rows)
+        ss.update(final=final, final_checks=check(final), final_edits=copy.deepcopy(ss['edits']))
+    c[1].download_button('Descarregar la proposta per revisar-la a l’Excel', _plan_bytes(plan, ss['checks'], ss['files']), f"Proposta_{_code(plan)}.xlsx",
+                         mime=XLSX, width='stretch', help='Amb desplegables. Després es carrega a «Validar una proposta revisada a l’Excel».')
+    final = ss.get('final')
+    if final is not None:
+        if ss['final_edits'] != ss['edits']:
+            st.info('Hi ha canvis posteriors a la validació: torna a prémer «Validar i preparar els correus».')
+        _final(final, ss['final_checks'], ss['files'])
+    st.divider()
+    _show(final if final is not None else plan, ss['final_checks'] if final is not None else ss['checks'])
+
+
+def all_warnings_of(cfg, cov) -> list:
+    order = {ERROR: 0, AVIS: 1, INFO: 2}
+    return sorted(cfg.warnings + cov.warnings, key=lambda w: order.get(w.level, 3))
+
+
+def _review(config, reviewed):
+    try:
+        cfg = load_config(io.BytesIO(config[1]), config[0])
+        plan = read_proposal(io.BytesIO(reviewed[1]), cfg, reviewed[0])
+    except Exception as e:
+        st.error(f"No es pot llegir: {e}")
+        return
+    checks = check(plan)
+    st.caption(f"{reviewed[0]}. Canvis de Gestió TD: {len(changed_blocks(plan))} de {len(plan.blocks)} agendes o volums. Pendents: {len(plan.pendings)}.")
+    _metrics(plan)
+    _final(plan, checks)
+    st.divider()
+    _show(plan, checks)
 
 
 def main():
     _gate()
-    st.title('Assignació d\'activitat programada TD')
-    st.caption("Demanda de la setmana + perfil i preferències dels radiòlegs → qui fa què. Versió " + __version__)
-
-    # ------------------------------------------------------------- Entrada
+    ss = st.session_state
+    st.title('Activitat programada TD')
+    st.caption(f"Cobertures dels centres i quadre de TD → proposta de qui informa què, setmana a setmana. Versió {__version__}")
+    mode = st.radio('Què vols fer?', [NEW, REVIEW], horizontal=True, label_visibility='collapsed')
     sb = st.sidebar
-    sb.header('Entrada')
-    up = sb.file_uploader('Fitxer d\'entrada setmanal (.xlsx)', type=['xlsx'])
-    if sb.button('Carregar la demo', help='Dades fictícies: radiòlegs Alpha, Beta... i centres Hospital Demo.'):
-        st.session_state['input'] = ('DEMO_Entrada_Setmana_2026W43.xlsx', _demo_bytes())
-        st.session_state['input_source'] = 'demo'
-        st.session_state.pop('result', None)
-    if up is not None and st.session_state.get('upload_id') != up.file_id:
-        # Fitxer nou a l'uploader (no es torna a carregar si després s'ha triat la demo)
-        st.session_state['upload_id'] = up.file_id
-        st.session_state['input'] = (up.name, up.getvalue())
-        st.session_state['input_source'] = 'upload'
-        st.session_state.pop('result', None)
-    elif up is None and st.session_state.get('input_source') == 'upload':
-        # S'ha tret el fitxer de l'uploader: es buida l'entrada
-        for k in ('input', 'input_source', 'upload_id', 'result'):
-            st.session_state.pop(k, None)
+    sb.header('Fitxers')
+    if not _secret('ENTORN_INTERN'):
+        sb.warning('No hi pugis dades reals si l’app no s’executa en un equip o servidor de l’IDI.')
+    up_cfg = sb.file_uploader('Quadre de Gestió TD', type=['xlsx'], key='up_cfg')
+    up_cov = sb.file_uploader('Cobertures i extraccions del SAP', type=['xlsx'], accept_multiple_files=True, key='up_cov') if mode == NEW else None
+    up_prev = sb.file_uploader('Assignació validada anterior (opcional)', type=['xlsx'], key='up_prev',
+                               help='Dona continuïtat: rotació de les agendes, equitat de l’extra, pendents i el que ja està validat.') if mode == NEW \
+        else sb.file_uploader('Proposta revisada', type=['xlsx'], key='up_rev')
+    if sb.button('Carregar la demo', help='Dades fictícies: radiòlegs Alpha, Beta... i centres Demo.', width='stretch'):
+        ss['demo'] = True
+    if up_cfg is not None:
+        ss['demo'] = False
     sb.divider()
-    sb.download_button('Plantilla d\'entrada buida', _template_bytes(), 'Plantilla_Entrada_Setmanal.xlsx',
-                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', width='stretch')
-    sb.download_button('Entrada de demostració', _demo_bytes(), 'DEMO_Entrada_Setmana_2026W43.xlsx',
-                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', width='stretch')
-
-    if 'input' not in st.session_state:
-        st.info("Puja el fitxer d'entrada de la setmana o carrega la demo (barra lateral).")
-        st.markdown(
-            "- **Radiòlegs**: un cop, i quan hi ha canvis. Mínim (obligació) i Màxim (capacitat) setmanals, "
-            "centres on pot informar, dies sense activitat i, per a cada activitat, S (la fa) o P (la prefereix).\n"
-            "- **Demanda**: cada setmana, una fila per agenda o volum: centre, data, franja, activitat, exploracions, "
-            "àmbit i, si hi ha pacte, el radiòleg fix.\n"
-            "- **Absències**: V, B, C, A, G, M a la graella de la setmana.\n\n"
-            "L'ordre de prioritat és: cobrir la demanda (primer la que té ingressats), respectar el radiòleg fix, "
-            "omplir l'obligació de cadascú, repartir l'extra en proporció a la capacitat declarada, no partir agendes "
-            "sense necessitat i, finalment, l'activitat preferida.")
-        return
-
-    name, data = st.session_state['input']
-    ent, load_error = _load(data, name)
-    if load_error:
-        st.error(load_error)
-        return
-    if ent.week is None or ent.has_errors():
-        st.error("L'entrada té errors que impedeixen assignar. Corregeix-los al fitxer i torna'l a pujar.")
-        _warnings_table(ent.warnings, 'Lectura de l\'entrada', expanded=True)
-        return
-
-    params = _params_form(ent.params)
-    rws, _ = build_radweeks(ent, params)
-    demand = sum(b.n_exams for b in ent.blocks)
-    st.subheader(f"Setmana {week_label(ent.week)}")
-    c = st.columns(4)
-    c[0].metric('Exploracions demanades', demand, help=f"{len(ent.blocks)} blocs de demanda")
-    c[1].metric('Capacitat disponible', f"{sum(rw.cap for rw in rws.values()):.0f}",
-                help='Màxim declarat × disponibilitat de la setmana (absències i festius).')
-    c[2].metric('Obligació contractual', f"{sum(rw.min for rw in rws.values()):.0f}",
-                help='Suma dels Mínims, ajustats a la disponibilitat.')
-    c[3].metric('Radiòlegs disponibles', sum(1 for rw in rws.values() if rw.cap > 0),
-                help=f"{sum(1 for r in ent.radiologists.values() if r.active)} actius al fitxer")
-    st.caption(f"Fitxer: {name}")
-    _warnings_table(ent.warnings, 'Lectura de l\'entrada')
-
-    if st.button('Assignar', type='primary'):
-        with st.spinner('Calculant l\'assignació...'):
-            st.session_state['result'] = plan(ent, params)
-    res = st.session_state.get('result')
-    if res is None:
-        return
-    if not _same_params(res.params, params):
-        st.info("Has canviat els paràmetres: torna a prémer Assignar per recalcular. Es mostra el resultat anterior.")
-
-    # ----------------------------------------------------------- Resultat
-    asg = sum(a.n_exams for a in res.assignments)
-    pend = sum(p.n_exams for p in res.pendings)
-    errs = [w for w in res.validation if w.level == ERROR]
-    st.divider()
-    c = st.columns(5)
-    c[0].metric('Assignades', asg)
-    c[1].metric('Pendents', pend)
-    c[2].metric('Cobertura', f"{asg / demand * 100:.0f}%" if demand else '-')
-    c[3].metric('Radiòlegs amb activitat', len({a.radiologist_key for a in res.assignments}))
-    status = {'OPTIMAL': 'Òptim', 'FEASIBLE': 'Vàlid'}.get(res.stats.status, res.stats.status)
-    c[4].metric('Càlcul', status, help=f"{res.stats.wall_time:.1f} s. Òptim = la millor assignació possible amb aquestes regles; "
-                                       "Vàlid = compleix les regles però no s'ha pogut demostrar que sigui la millor dins del temps.")
-    if errs:
-        st.error(f"La validació independent ha trobat {len(errs)} errors: vegeu Avisos.")
+    t_cfg, t_cov = _templates()
+    sb.download_button('Plantilla del quadre de TD', t_cfg, 'Plantilla_Quadre_TD.xlsx', mime=XLSX, width='stretch')
+    sb.download_button('Plantilla de cobertura', t_cov, 'Plantilla_Cobertura.xlsx', mime=XLSX, width='stretch')
+    grab = lambda f: (f.name, f.getvalue())
+    if ss.get('demo'):
+        (name, data), covs = _demo()
+        config, coverages = (name, data), tuple((n, d) for d, n in covs)
+        st.caption('Demo amb dades fictícies de gener de 2027.')
     else:
-        st.success('Validació independent superada: cap infracció de les regles dures.')
-    if res.stats.status.startswith('RESERVA'):
-        st.warning("El càlcul no ha trobat solució dins del temps i s'ha fet servir un repartiment simple de reserva. "
-                   "Augmenta el temps màxim de càlcul i torna a assignar abans de fer-lo servir.")
-    st.download_button('Descarregar l\'assignació (Excel)', _plan_bytes(res), f"Assignacio_{week_code(res.week)}.xlsx",
-                       mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', type='primary')
-
-    t1, t2, t3, t4 = st.tabs(['Assignacions', 'Per radiòleg', f'Pendents ({pend})', 'Avisos'])
-    with t1:
-        h, rows = assignment_rows(res)
-        df = pd.DataFrame(rows, columns=h)
-        df['Data'] = df['Data'].apply(_fmt_date)
-        f = st.columns(3)
-        rads = f[0].multiselect('Radiòleg', sorted(df['Radiòleg'].unique()), placeholder='Tots')
-        centres = f[1].multiselect('Centre', sorted(df['Centre'].unique()), placeholder='Tots')
-        days = f[2].multiselect('Dia', [d for d in WEEKDAY_SHORT + ['Setmana'] if d in set(df['Dia'])], placeholder='Tots')
-        if rads:
-            df = df[df['Radiòleg'].isin(rads)]
-        if centres:
-            df = df[df['Centre'].isin(centres)]
-        if days:
-            df = df[df['Dia'].isin(days)]
-        st.dataframe(df.drop(columns=['ID', 'Correu']), hide_index=True, width='stretch', height=_height(len(df)))
-    with t2:
-        ch = _capacity_chart(res)
-        if ch is not None:
-            st.altair_chart(ch, use_container_width=True)
-        h, rows = radiologist_rows(res)
-        dfr = pd.DataFrame(rows, columns=h)
-        for col in ('Disponibilitat', 'Ocupació', "Ocupació de l'extra", 'En activitat preferida'):
-            dfr[col] = dfr[col].apply(_fmt_pct)
-        st.dataframe(dfr.drop(columns=['Correu']), hide_index=True, width='stretch', height=_height(len(dfr)))
-    with t3:
-        if not res.pendings:
-            st.write('Tota la demanda està assignada.')
-        bmap = res.blocks_by_id()
-        for pd_ in res.pendings:
-            b = bmap[pd_.block_id]
-            when = f"{_fmt_date(b.date)} {b.when().split()[0]}" if b.date else 'Setmana'
-            head = ' · '.join(x for x in (when, b.franja, b.centre, b.agenda, b.activity_label, b.scope) if x)
-            st.markdown(f"**{head}**: {pd_.n_exams} pendents (fila {b.row} de la Demanda)")
-            st.markdown('\n'.join(f"- {r}" for r in pd_.reasons)
-                        + (f"\n- Candidats per a una gestió manual: {', '.join(pd_.candidates)}" if pd_.candidates else ''))
-    with t4:
-        seen = {tuple(w.as_row().values()) for w in ent.warnings}
-        own = [w for w in res.warnings if tuple(w.as_row().values()) not in seen]
-        _warnings_table(list(res.validation) + own, 'Validació i càlcul', expanded=True)
+        config = grab(up_cfg) if up_cfg else None
+        coverages = tuple(grab(f) for f in up_cov) if up_cov else ()
+    if mode == REVIEW:
+        if config and up_prev:
+            _review(config, grab(up_prev))
+        else:
+            st.info('Carrega el quadre de TD i la proposta que has revisat a l’Excel. L’eina comprova els canvis i prepara els correus.')
+        return
+    if not config or not coverages:
+        st.info('Carrega el quadre de Gestió TD i les cobertures dels centres, o la demo.')
+        st.markdown(
+            '- **Llegeix** les cobertures tal com arriben, i avisa del que no entén amb el fitxer i la fila.\n'
+            '- **Proposa** qui fa cada agenda: primer l’activitat fixa, després l’extra, en proporció al que cadascú pot assumir i segons especialitat, modalitat i centre prioritari.\n'
+            '- **Gestió TD decideix**: accepta, canvia, comparteix o rebutja. L’eina comprova els canvis.\n'
+            '- **Prepara** un correu per radiòleg i un calendari per centre. No envia res.')
+        return
+    _new_proposal(config, coverages, grab(up_prev) if up_prev else None)
 
 
 main()

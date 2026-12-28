@@ -1,8 +1,8 @@
-"""Normalització de textos, números, dates, dies de la setmana, franges i àmbit.
+"""Normalització de textos, números, dates, franges, modalitats, òrgans i noms.
 
 Tot el que entra per Excel passa per aquí abans d'arribar al model, de manera que
-"RM-Neuro", "rm neuro" i "RM Neuro" són la mateixa activitat, i "dilluns", "Dl" i
-"lunes" són el mateix dia.
+"MSK", "SME", "Osteo" i "SMS" són la mateixa especialitat, "Setmana 9 al 15 novembre"
+és una setmana i "Dra. Alpha" és Alpha, Anna.
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ _STOP = {'de', 'del', 'dels', 'la', 'el', 'els', 'les', 'l', 'd', 'i', 'y', 'the
 def words(s, singles: bool = False) -> set:
     """Paraules significatives (sense accents ni articles) per comparar noms.
 
-    Els números es mantenen sempre ('CAP Badalona 2'). Les lletres soltes només si
+    Els números es mantenen sempre ('CAP Demo 2'). Les lletres soltes només si
     singles=True, i encara llavors una lletra amb punt ('H.', 'U.', 'A.') és una
     abreviatura i no compta; una lletra sense punt ('Edifici A') forma part del nom."""
     out = set()
@@ -339,39 +339,196 @@ def parse_franja(v) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Àmbit del pacient
+# Mesos i setmanes escrites a mà
 # ---------------------------------------------------------------------------
 
-AMBITS = ['Ambulatori', 'Ingressat', 'Mixt']
-AMB, INGR, MIXT = 'Ambulatori', 'Ingressat', 'Mixt'
+MONTHS_CA = ['Gener', 'Febrer', 'Març', 'Abril', 'Maig', 'Juny', 'Juliol', 'Agost', 'Setembre', 'Octubre',
+             'Novembre', 'Desembre']
+_MONTH_WORDS = {}
+for _i, _names in enumerate([
+        ('gener', 'enero'), ('febrer', 'febrero'), ('marc', 'marzo'), ('abril',), ('maig', 'mayo'),
+        ('juny', 'junio'), ('juliol', 'julio'), ('agost', 'agosto'), ('setembre', 'septiembre', 'setiembre'),
+        ('octubre',), ('novembre', 'noviembre'), ('desembre', 'diciembre')]):
+    for _n in _names:
+        _MONTH_WORDS[_n] = _i + 1
 
 
-def parse_ambit(v) -> Optional[str]:
-    """'' si és buit; None si no s'interpreta. Si el text parla d'ingressats i d'ambulatoris
-    alhora ('Ambulatori i ingressat', 'CEX + ingressats') és Mixt."""
-    k = norm_key(v)
-    if k == '':
-        return ''
-    if k in ('i', 'h', 'ing'):
-        return INGR
-    if k == 'a':
-        return AMB
-    if 'mix' in k:
-        return MIXT
-    text = fold(v)
-    negated = (re.search(r'\b(sense|sin|no|without)\b[^a-z]*(pacients?\s+|pacientes?\s+)?(ingr|hosp|inpat)', text)
-               or re.search(r'\bcap\s+(pacients?\s+)?(ingr|hosp|inpat)', text))      # 'cap ingressat', no 'CAP/Hosp'
-
-    inp = any(t in k for t in ('ingr', 'hosp', 'inpat', 'planta')) and not negated
-    amb = any(t in k for t in ('amb', 'cex', 'consult', 'extern', 'outpat')) or bool(negated)
-    if inp and amb:
-        return MIXT
-    if inp:
-        return INGR
-    if amb:
-        return AMB
-    return None
+def month_in_text(s, skip=()) -> Optional[int]:
+    """'Cobertura Demo Nord novembre.xlsx' -> 11. Compta l'últim mes esmentat i no compten les
+    paraules del nom del centre (skip): 'Dos de Maig novembre' és novembre."""
+    out = None
+    for tok in re.findall(r'[a-z]+', fold(s)):
+        if tok in _MONTH_WORDS and tok not in skip:
+            out = _MONTH_WORDS[tok]
+    return out
 
 
-def has_inpatients(scope: str) -> bool:
-    return scope in (INGR, MIXT)
+_WEEK_RE = re.compile(r"(\d{1,2})\s*(?:de\s+|d')?([a-z]+)?\s*(?:al|a|-|fins al)\s*(\d{1,2})\s*(?:de\s+|d')?([a-z]+)?")
+
+
+def parse_week_label(s, year: int, month_hint: Optional[int] = None) -> Optional[dt.date]:
+    """Dilluns de 'Setmana 9 al 15 novembre', 'Del 2 al 8', 'Setmana 28 desembre al 3 gener'."""
+    f = fold(s)
+    m = _WEEK_RE.search(f)
+    if not m:
+        return None
+    d1, d2 = int(m.group(1)), int(m.group(3))
+    m1, m2 = _MONTH_WORDS.get(m.group(2) or ''), _MONTH_WORDS.get(m.group(4) or '')
+    if m2 is None and m1 is None:
+        m1 = month_hint
+    if m1 is None and m2 is not None:
+        m1 = m2 if d1 <= d2 else (m2 - 1 or 12)
+    if m1 is None:
+        return None
+    for y in (year, year + 1, year - 1):
+        try:
+            d = dt.date(y, m1, d1)
+        except ValueError:
+            continue
+        if d.weekday() == 0:
+            return d
+    try:
+        return monday_of(dt.date(year, m1, d1))
+    except ValueError:
+        return None
+
+
+def iso_label(monday: dt.date) -> str:
+    """'09/11-15/11'."""
+    return f"{monday:%d/%m}-{monday + dt.timedelta(days=6):%d/%m}"
+
+
+def month_name(d: dt.date) -> str:
+    return f"{MONTHS_CA[d.month - 1]} {d.year}"
+
+
+# ---------------------------------------------------------------------------
+# Modalitat, especialitat (òrgan o sistema) i complexitat
+# ---------------------------------------------------------------------------
+
+SPEC_LABEL = {'N': 'Neuro', 'B': 'Body', 'SMS': 'Múscul', 'C': 'Cardio', 'MA': 'Mama', 'PR': 'Pròstata',
+              'COL': 'Columna'}
+_ORGANS = [
+    ('N', ('neur', 'nrl', 'nr', 'crani', 'cerebr', 'encefal', 'hipofis', 'oid')),
+    ('B', ('bod', 'bdy', 'boy', 'abd', 'tora', 'pelvi', 'hepat', 'fetge', 'colang', 'uro', 'digest', 'renal')),
+    ('SMS', ('sms', 'msk', 'msq', 'sme', 'oste', 'muscul', 'articul', 'genoll', 'espatll', 'maluc', 'peu', 'turmell',
+             'ma', 'canell', 'colze', 'sacroil', 'atm', 'mandib', 'rodilla', 'hombro', 'cadera', 'mano', 'tobillo')),
+    ('C', ('cardi', 'cor', 'coronari', 'corazon')),
+    ('MA', ('mama', 'mames', 'mamo')),
+    ('PR', ('prost',)),
+    ('COL', ('column', 'cervic', 'dorsal', 'lumb', 'sacr', 'raquis')),
+]
+_MOD_TOK = {'rm': 'RM', 'rmn': 'RM', 'mr': 'RM', 'tc': 'TC', 'tac': 'TC', 'ct': 'TC', 'rx': 'RX', 'eco': 'ECO'}
+_SKIP = {'de', 'd', 'del', 'la', 'el', 'l', 'i', 'y', 'e', 'sense', 'sin', 'amb', 'con', 'contrast', 'contraste',
+         'estudi', 'estudis', 'virtual'}
+_COMPOUND = {'cervicodorsal': 'COL', 'dorsolumbar': 'COL', 'cap i coll': 'N', 'toracoabdominal': 'B',
+             'toracoabdominopelvic': 'B', 'misc': 'MISC'}
+
+
+def _organ_of(tok: str) -> str:
+    if tok in _COMPOUND:
+        return _COMPOUND[tok]
+    if tok.startswith('miscel'):
+        return 'MISC'
+    for code, pref in _ORGANS:
+        for p in pref:
+            if tok == p or (len(p) >= 3 and tok.startswith(p)):
+                return code
+    return ''
+
+
+def parse_organs(v) -> tuple:
+    """(['N', 'B'], [paraules no enteses]). 'NRL/BOD/MSQ' -> N, B, SMS; 'RM mama' -> MA.
+
+    En una prestació ('RM de genoll sense contrast') compta la primera part del cos."""
+    f = fold(v)
+    if not f:
+        return [], []
+    for k, code in _COMPOUND.items():
+        if ' ' in k and k in f:
+            f = f.replace(k, ' ' + SPEC_LABEL.get(code, '').lower()[:4] + ' ')
+    codes, unknown = [], []
+    for tok in re.split(r'[^a-z0-9]+', f):
+        if not tok or tok in _SKIP or tok in _MOD_TOK or tok.isdigit() or re.fullmatch(r'\d+(t|5t)?', tok):
+            continue
+        c = _organ_of(tok)
+        if c == 'MISC':
+            for x in ('N', 'B', 'SMS'):
+                if x not in codes:
+                    codes.append(x)
+        elif c:
+            if c not in codes:
+                codes.append(c)
+        else:
+            unknown.append(tok)
+    return codes, unknown
+
+
+def parse_specs(v) -> list:
+    """Especialitats d'un perfil: 'B-N-SMS' -> ['B', 'N', 'SMS'], 'Body' -> ['B']."""
+    out = []
+    for tok in re.split(r'[^a-z0-9]+', fold(v)):
+        c = {'b': 'B', 'n': 'N', 'sms': 'SMS', 'c': 'C'}.get(tok) or _organ_of(tok)
+        if c == 'MISC':
+            out += [x for x in ('N', 'B', 'SMS') if x not in out]
+        elif c and c not in out:
+            out.append(c)
+    return out
+
+
+def parse_modalities(v) -> list:
+    """'TC y RM' -> ['TC', 'RM'], 'TC-RM' -> ['TC', 'RM'], 'RM ' -> ['RM']."""
+    out = []
+    for tok in re.split(r'[^a-z]+', fold(v)):
+        m = _MOD_TOK.get(tok)
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def parse_complexity(v) -> str:
+    """'Alta', 'Baixa', 'Normal' o ''. 'Alta/baixa' (mixta) compta com a normal."""
+    f = fold(v)
+    hi, lo = bool(re.search(r'alt', f)), bool(re.search(r'baix|baj|low', f))
+    if hi and lo:
+        return 'Normal'
+    return 'Alta' if hi else 'Baixa' if lo else ('Normal' if re.search(r'norm|mitj|med', f) else '')
+
+
+# ---------------------------------------------------------------------------
+# Capacitat escrita a mà: 'TC 20-30; RM 10', '50TC o RM', '30-50', 'RM próstata 5-10'
+# ---------------------------------------------------------------------------
+
+def parse_capacity(v) -> list:
+    """[(modalitat o '*', òrgan o '', mínim, màxim)]. Un número sol val per a qualsevol modalitat."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return []
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return [('*', '', float(v), float(v))]
+    out = []
+    for part in re.split(r'[;\n]+|(?<=\d)\s*,\s*(?=[A-Za-z])', str(v)):
+        f = fold(part)
+        m = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:-|a|–)?\s*(\d+(?:[.,]\d+)?)?', f)
+        if not m:
+            continue
+        a = float(m.group(1).replace(',', '.'))
+        b = float(m.group(2).replace(',', '.')) if m.group(2) else a
+        words_ = re.sub(r'\d+(?:[.,]\d+)?', ' ', f)
+        mods = [x for x in (_MOD_TOK.get(t) for t in re.split(r'[^a-z]+', words_)) if x]
+        either = bool(re.search(r'\b(tc|tac)\b.*\b(o|or)\b.*\brm\b|\brm\b.*\b(o|or)\b.*\b(tc|tac)\b', words_))
+        organ = 'PR' if 'prost' in words_ else ''
+        mod = '*' if either or not mods else mods[0]
+        out.append((mod, organ, min(a, b), max(a, b)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Noms de centres
+# ---------------------------------------------------------------------------
+
+_CENTRE_NOISE = {'idi', 'hospital', 'universitari', 'universitario', 'h', 'cap', 'centre', 'centro', 'barcelona',
+                 'virtual', 'hvh', 'doctor', 'dr', 'de', 'd', 'del', 'la', 'el', 'l'}
+
+
+def centre_words(s) -> frozenset:
+    return frozenset(w for w in re.split(r"[^a-z0-9]+", fold(s)) if w and w not in _CENTRE_NOISE)

@@ -1,12 +1,13 @@
-"""Estructures de dades del nucli d'assignació.
+"""Estructures de dades.
 
 Vocabulari:
-  Activitat  modalitat + subespecialitat tal com surt a les columnes de competències
-             de la pestanya Radiòlegs (p. ex. "RM Neuro"). La unitat és l'exploració.
-  Bloc       una fila de la pestanya Demanda: centre, data (o tota la setmana), franja,
-             activitat i nombre d'exploracions. Opcionalment, el radiòleg fix pactat.
-  Capacitat  Mínim (obligació contractual) i Màxim (el que el radiòleg declara que pot
-             fer) per setmana, en exploracions, escalats per la disponibilitat real.
+  Agenda       una fila de la cobertura d'un centre: data, sala, franja, modalitat, òrgan
+               o sistema i nombre d'exploracions.
+  Unitat       als centres que treballen a SAP s'assignen agendes senceres; a la
+               plataforma, el RIS i RM3 virtual s'assignen exploracions (es poden repartir).
+  Fixa         activitat programada fixa: el quadre setmanal pactat amb cada radiòleg.
+  Extra        activitat addicional: mitjana i màxim setmanals que cadascú pot assumir.
+  Roda         els radiòlegs que habitualment informen un centre, per ordre de prioritat.
 """
 from __future__ import annotations
 
@@ -14,86 +15,51 @@ import datetime as dt
 from dataclasses import dataclass, field
 from typing import ClassVar, Optional
 
-from .normalize import AMB, words, norm_key, has_inpatients, WEEKDAY_SHORT
-
-# ---------------------------------------------------------------------------
-# Avisos
-# ---------------------------------------------------------------------------
+from .normalize import WEEKDAY_SHORT, SPEC_LABEL, fold, iso_label, norm_key
 
 ERROR, AVIS, INFO = 'Error', 'Avís', 'Info'
+FIXA, EXTRA = 'Fixa', 'Extra'
+AGENDA, ESTUDIS = 'Agendes', 'Exploracions'
+PROPOSTA, VALIDADA, CANVIADA = 'Proposta', 'Validada', 'Canviada'
 
 
 @dataclass
 class DataWarning:
-    level: str            # Error | Avís | Info
-    category: str         # p. ex. 'Radiòlegs', 'Demanda', 'Absències', 'Validació'
+    level: str
+    category: str
     message: str
-    source: str = ''      # pestanya / fila
-    suggestion: str = ''  # acció recomanada
+    source: str = ''
+    suggestion: str = ''
 
     def as_row(self) -> dict:
         return {'Nivell': self.level, 'Categoria': self.category, 'Missatge': self.message,
                 'Origen': self.source, 'Suggeriment': self.suggestion}
 
 
-# ---------------------------------------------------------------------------
-# Paràmetres
-# ---------------------------------------------------------------------------
-
 @dataclass
 class Params:
-    target_utilisation: float = 0.80        # ocupació objectiu de la capacitat extra
-    min_chunk: int = 5                      # mida mínima d'un lot quan es divideix un bloc
-    max_rads_per_block: int = 4
-    split_cost_exams: float = 20.0          # cost de dividir un bloc, en "exploracions equivalents"
-    time_limit_s: float = 20.0
-    working_days: list = field(default_factory=lambda: [0, 1, 2, 3, 4])
-    holidays: list = field(default_factory=list)   # festius (dates) de la setmana
-    seed: Optional[int] = None              # None -> derivat de la setmana
+    margin: float = 0.20              # marge sobre el màxim setmanal per no partir una agenda
+    min_chunk: int = 5                # lot mínim quan es reparteixen exploracions
+    weight_low: float = 1.0           # multiplicadors de complexitat
+    weight_normal: float = 1.0
+    weight_high: float = 1.0
+    outside_roster: bool = True       # si ningú de la roda pot, proposar algú de fora (marcat)
+    fill_fixed: bool = True           # l'activitat d'altres centres també completa els estudis fixos
+    time_limit_s: float = 15.0
+    reply_to: str = ''                # bústia de Gestió TD per a les respostes
+    signature: str = 'Gestió de Telediagnòstic · IDI'
 
-    LIMITS: ClassVar[dict] = {'target_utilisation': (0.3, 1.0), 'min_chunk': (1, 50), 'max_rads_per_block': (1, 20),
-                              'split_cost_exams': (0.0, 100.0), 'time_limit_s': (1.0, 300.0)}
+    LIMITS: ClassVar[dict] = {'margin': (0.0, 1.0), 'min_chunk': (1, 50), 'weight_low': (0.1, 5.0),
+                              'weight_normal': (0.1, 5.0), 'weight_high': (0.1, 5.0), 'time_limit_s': (1.0, 120.0)}
 
     def clamp(self) -> 'Params':
-        """Porta cada paràmetre dins del seu rang (els mateixos rangs a la lectura, la CLI i l'app)."""
         for name, (lo, hi) in self.LIMITS.items():
-            v = getattr(self, name)
-            v = min(hi, max(lo, v))
+            v = min(hi, max(lo, getattr(self, name)))
             setattr(self, name, int(round(v)) if isinstance(lo, int) else float(v))
         return self
 
-    def describe(self) -> list:
-        return [
-            ("Ocupació objectiu de l'extra (%)", f"{self.target_utilisation * 100:.0f}"),
-            ('Mida mínima de lot (exploracions)', str(self.min_chunk)),
-            ('Màxim de radiòlegs per bloc', str(self.max_rads_per_block)),
-            ('Cost de dividir un bloc (exploracions equivalents)', f"{self.split_cost_exams:g}"),
-            ('Temps màxim de càlcul (s)', f"{self.time_limit_s:g}"),
-            ('Dies laborables', ', '.join(WEEKDAY_SHORT[d] for d in self.working_days)),
-            ('Festius', ', '.join(d.strftime('%d/%m/%Y') for d in sorted(self.holidays)) or '-'),
-        ]
-
-
-# ---------------------------------------------------------------------------
-# Activitats i radiòlegs
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Activity:
-    key: str        # norm_key de l'etiqueta: 'rmneuro'
-    label: str      # 'RM Neuro'
-
-
-def centre_matches(token: str, centre: str) -> bool:
-    """'Bellvitge' i 'H. Bellvitge' casen amb 'Hospital Universitari de Bellvitge';
-    'CAP Badalona 2' no casa amb 'CAP Badalona 1', ni 'Edifici A' amb 'Edifici B'.
-
-    Els números i les lletres soltes sense punt ('Edifici A', 'CAP Terrassa A') formen
-    part del nom; les lletres amb punt ('H.', 'H.U.') són abreviatures i no compten."""
-    if norm_key(token) == norm_key(centre):
-        return True
-    tw = words(token, singles=True)
-    return bool(tw) and tw <= words(centre, singles=True)
+    def weight(self, complexity: str) -> float:
+        return {'Alta': self.weight_high, 'Baixa': self.weight_low}.get(complexity, self.weight_normal)
 
 
 @dataclass
@@ -101,201 +67,272 @@ class Radiologist:
     name: str
     key: str
     email: str = ''
-    active: bool = True
-    weekly_min: float = 0.0       # obligació contractual setmanal (exploracions)
-    weekly_max: float = 0.0       # capacitat màxima declarada (exploracions)
-    centres: list = field(default_factory=list)      # centres on pot informar ([] = tots)
-    days_off: list = field(default_factory=list)     # dies de la setmana sense activitat (0 = dilluns)
+    specs: list = field(default_factory=list)          # 'N', 'B', 'SMS', 'C', 'MA', 'PR'
+    mods: list = field(default_factory=list)           # 'TC', 'RM'
+    fixed_min: float = 0.0                             # estudis fixos setmanals
+    fixed_max: float = 0.0
+    fixed_centres: list = field(default_factory=list)  # claus de centre en ordre de prioritat
+    mean: float = 0.0                                  # extra: mitjana setmanal que pot assumir
+    max: float = 0.0                                   # extra: màxim setmanal
+    mod_mean: dict = field(default_factory=dict)       # {'TC': 20} si ho dona per modalitat
+    mod_max: dict = field(default_factory=dict)
+    extra_centres: list = field(default_factory=list)
+    extra_active: bool = True
+    in_fixed: bool = False
+    in_extra: bool = False
+    guard: str = ''
     notes: str = ''
-    competences: dict = field(default_factory=dict)  # clau d'activitat -> 'S' | 'P'
+    sources: list = field(default_factory=list)
+
+    @property
+    def extra_mean(self) -> float:
+        return self.mean if self.extra_active else 0.0
+
+    @property
+    def extra_max(self) -> float:
+        return self.max if self.extra_active else 0.0
+
+    def covers(self, need: list) -> bool:
+        """'COL' (columna) la fan neuro i múscul; pròstata, qui fa body."""
+        for s in need:
+            if s == 'COL':
+                if not ({'N', 'SMS'} & set(self.specs)):
+                    return False
+            elif s == 'PR':
+                if not ({'PR', 'B'} & set(self.specs)):
+                    return False
+            elif s not in self.specs:
+                return False
+        return True
+
+    def does(self, mod: str) -> bool:
+        return not mod or mod in self.mods
+
+
+@dataclass
+class Centre:
+    key: str
+    name: str
+    aliases: list = field(default_factory=list)
+    entry: str = ''                   # SAP, RIS, Plataforma
+    unit: str = AGENDA
+    protocol: bool = False            # cal protocol·litzar abans: avisar amb dies
+    notice_days: int = 0
+    only_roster: bool = False         # accés restringit (p. ex. RIS): només la roda
+    rotate_weeks: int = 0             # màxim de setmanes seguides amb la mateixa agenda (0 = sense límit)
+    count_patients: bool = False      # comptar pacients quan la cobertura els diu ('18 PACIENTS')
+    fixed_roster: list = field(default_factory=list)    # hi fan activitat fixa (claus, per ordre)
+    extra_roster: list = field(default_factory=list)    # hi fan activitat extra
+    default_mods: list = field(default_factory=list)
+    default_specs: list = field(default_factory=list)
+    notes: str = ''
     row: int = 0
 
-    def can_do(self, activity_key: str) -> bool:
-        return self.competences.get(activity_key) in ('S', 'P')
-
-    def prefers(self, activity_key: str) -> bool:
-        return self.competences.get(activity_key) == 'P'
-
-    def can_report_at(self, centre: str) -> bool:
-        return not self.centres or any(centre_matches(t, centre) for t in self.centres)
+    @property
+    def roster(self) -> list:
+        return list(dict.fromkeys(self.fixed_roster + self.extra_roster))
 
 
-# ---------------------------------------------------------------------------
-# Demanda
-# ---------------------------------------------------------------------------
+RULE_KINDS = ('Exclusiu', 'Ordre', 'Fix', 'Primer', 'Compta')
+
+
+@dataclass
+class Rule:
+    """Exclusiu: només aquests · Ordre: opció 1, 2, 3 · Fix: sempre d'aquest radiòleg ·
+    Primer: rep l'extra abans que els altres, fins a N estudis (o la seva mitjana) · Compta:
+    l'agenda val N estudis per a ell/a."""
+    kind: str
+    centre: str = ''
+    mod: str = ''
+    organ: str = ''
+    room: str = ''
+    franja: str = ''
+    weekday: Optional[int] = None
+    weekend: bool = False
+    rads: list = field(default_factory=list)      # claus
+    names: list = field(default_factory=list)     # noms (també dels que no tenen perfil)
+    value: float = 0.0
+    notes: str = ''
+    row: int = 0
+
+    def matches(self, b: 'Block') -> bool:
+        if self.centre and self.centre != b.centre:
+            return False
+        if self.mod and b.mod and self.mod != b.mod:
+            return False
+        if self.organ and self.organ not in b.specs:
+            return False
+        if self.room and self.room not in b.room_key:
+            return False
+        if self.franja and b.franja and self.franja != b.franja:
+            return False
+        if self.weekday is not None and (b.date is None or b.date.weekday() != self.weekday):
+            return False
+        if self.weekend and (b.date is None or b.date.weekday() < 5):
+            return False
+        return True
+
 
 @dataclass
 class Block:
-    id: str                      # 'F012' = fila 12 de la pestanya Demanda
-    row: int
-    week: dt.date
-    date: Optional[dt.date]      # None = qualsevol dia de la setmana
+    """Un bloc per assignar en una setmana: una agenda (SAP) o un volum d'exploracions."""
+    id: str
+    centre: str                       # clau de centre
+    centre_name: str
+    week: dt.date                     # dilluns
+    date: Optional[dt.date]
+    date_end: Optional[dt.date]
+    mod: str
     franja: str
-    centre: str
-    agenda: str
-    activity_key: str            # '' si l'activitat no és al catàleg
-    activity_label: str
-    n_exams: int
-    scope: str = AMB
-    fixed_keys: list = field(default_factory=list)   # radiòlegs fixos pactats (claus)
-    fixed_names: list = field(default_factory=list)
+    room: str
+    specs: list
+    organ_text: str
+    n: int                            # exploracions
+    unit: str = AGENDA
+    complexity: str = ''
+    patients: Optional[int] = None
+    load: float = 0.0                 # càrrega que compta per a la capacitat
+    fixed: list = field(default_factory=list)       # radiòlegs ja assignats a la cobertura (claus)
+    fixed_text: str = ''
     notes: str = ''
+    source: str = ''
+    protocol: bool = False
+    estimated_week: bool = False      # volum mensual repartit per setmanes
+    locked: bool = False              # ja validada en una proposta anterior de la mateixa setmana
+    carried_from: Optional[dt.date] = None    # pendent d'una setmana anterior
+    avoid: list = field(default_factory=list)       # radiòlegs que Gestió TD ja ha rebutjat per a aquest bloc
 
     @property
-    def priority(self) -> int:
-        """3 = amb pacients ingressats (termini 24 h), 1 = la resta."""
-        return 3 if has_inpatients(self.scope) else 1
+    def room_key(self) -> str:
+        return norm_key(self.room)
 
     @property
-    def weekday(self) -> Optional[int]:
-        return self.date.weekday() if self.date else None
+    def divisible(self) -> bool:
+        return self.unit == ESTUDIS
 
     def when(self) -> str:
-        return f"{WEEKDAY_SHORT[self.date.weekday()]} {self.date:%d/%m}" if self.date else 'Setmana'
+        if self.date is None:
+            return f"setmana {iso_label(self.week)}"
+        s = f"{WEEKDAY_SHORT[self.date.weekday()]} {self.date:%d/%m}"
+        if self.date_end and self.date_end != self.date:
+            s += f" i {WEEKDAY_SHORT[self.date_end.weekday()]} {self.date_end:%d/%m}"
+        return s
+
+    def organ_label(self) -> str:
+        return '/'.join(SPEC_LABEL.get(s, s) for s in self.specs) or self.organ_text
+
+    def slot(self) -> tuple:
+        """La mateixa agenda d'una setmana a l'altra (per a la rotació)."""
+        return (self.centre, self.room_key, self.franja, self.date.weekday() if self.date else None, self.mod)
 
     def label(self) -> str:
-        parts = [self.centre, self.agenda, self.activity_label, self.when(), self.franja]
-        return ' · '.join(p for p in parts if p)
-
-
-# ---------------------------------------------------------------------------
-# Disponibilitat setmanal
-# ---------------------------------------------------------------------------
-
-NON_ABSENCE = ('festiu', 'dia sense activitat', 'cap de setmana', 'dia no laborable')
-
-
-@dataclass
-class RadWeek:
-    """Capacitat d'un radiòleg per a la setmana planificada."""
-    radiologist: Radiologist
-    availability: float                 # 0-1: dies que treballa aquesta setmana / dies habituals
-    work_days: set = field(default_factory=set)      # dates en què treballa (sense festius ni absències)
-    unavailable: dict = field(default_factory=dict)  # data -> motiu ('vacances', 'festiu', 'dia sense activitat'...)
-    half_days: set = field(default_factory=set)
-    cap: float = 0.0
-    min: float = 0.0
-
-    @property
-    def key(self) -> str:
-        return self.radiologist.key
-
-    @property
-    def extra(self) -> float:
-        return max(0.0, self.cap - self.min)
-
-    def available_on(self, d: dt.date) -> bool:
-        return d in self.work_days
-
-    def why_unavailable(self, d: dt.date) -> str:
-        return self.unavailable.get(d, 'no treballa aquell dia')
-
-    def absence_text(self) -> str:
-        """Absències pròpies agrupades: 'vacances Dj 22/10-Dv 23/10, mig dia Dl 19/10'."""
-        own = sorted((d, m) for d, m in self.unavailable.items() if m not in NON_ABSENCE)
-        if not own and not self.half_days:
-            return ''
-        if self.availability <= 0 and len({m for _, m in own}) == 1:
-            return f"{own[0][1]} tota la setmana"
-        groups = []
-        for d, m in own:
-            if groups and groups[-1][2] == m and (d - groups[-1][1]).days == 1:
-                groups[-1][1] = d
-            else:
-                groups.append([d, d, m])
-
-        def day(x):
-            return f"{WEEKDAY_SHORT[x.weekday()]} {x:%d/%m}"
-        parts = [f"{m} {day(a)}" if a == b else f"{m} {day(a)}-{day(b)}" for a, b, m in groups]
-        parts += [f"mig dia {day(d)}" for d in sorted(self.half_days)]
-        return ', '.join(parts)
-
-    def next_work_day(self, d: dt.date) -> Optional[dt.date]:
-        later = [x for x in self.work_days if x > d]
-        return min(later) if later else None
-
-
-# ---------------------------------------------------------------------------
-# Entrada i resultat
-# ---------------------------------------------------------------------------
-
-@dataclass
-class Entrada:
-    source: str
-    week: dt.date
-    params: Params
-    activities: dict                    # clau -> Activity
-    radiologists: dict                  # clau -> Radiologist
-    blocks: list
-    absences: dict = field(default_factory=dict)    # clau radiòleg -> {data: codi}
-    warnings: list = field(default_factory=list)
-
-    def has_errors(self) -> bool:
-        return any(w.level == ERROR for w in self.warnings)
-
-
-KIND_FIX, KIND_OBLIG, KIND_EXTRA = 'Fixa', 'Obligació', 'Extra'
+        parts = [self.centre_name, self.when(), self.franja, self.room, self.mod, self.organ_label()]
+        return ' · '.join(p for p in parts if p and fold(p) != '')
 
 
 @dataclass
 class Assignment:
-    id: str
     block_id: str
-    radiologist_key: str
-    n_exams: int
-    kind: str                 # 'Fixa', 'Obligació', 'Extra', 'Obligació + extra', 'Fixa + extra'
-    oblig_exams: int          # part dins de l'obligació setmanal
-    extra_exams: int          # part per sobre de l'obligació
-    fixed: bool = False
+    rad: str                          # clau de radiòleg (o nom si no té perfil)
+    name: str
+    n: int
+    load: float
+    extra: float = 0.0                # part de la càrrega que passa dels fixos i compta com a extra
     reason: str = ''
+    rank: int = 0                     # prioritat del centre per a aquest radiòleg (1 = principal)
     flags: list = field(default_factory=list)
+    status: str = PROPOSTA            # Proposta | Validada | Canviada (per Gestió TD)
+    comment: str = ''
+    was: str = ''                     # a qui ho havia proposat l'eina, si Gestió TD ho ha canviat
+
+    @property
+    def kind(self) -> str:
+        """Fixa o Extra; si una agenda és part i part, el que pesa més."""
+        return EXTRA if self.extra > self.load / 2 else FIXA
+
+    @property
+    def n_extra(self) -> int:
+        """Estudis que compten com a extra."""
+        return min(self.n, int(self.n * self.extra / self.load + 0.5)) if self.load else 0
+
+    @property
+    def kind_text(self) -> str:
+        e = self.n_extra
+        return FIXA if e == 0 else EXTRA if e == self.n else f"{self.n - e} fixa + {e} extra"
 
 
 @dataclass
 class Pending:
     block_id: str
-    n_exams: int
+    n: int
     reasons: list = field(default_factory=list)
     candidates: list = field(default_factory=list)
+    comment: str = ''
+    avoid: list = field(default_factory=list)       # a qui no s'ha de tornar a proposar
 
 
 @dataclass
-class SolveStats:
-    status: str
-    wall_time: float
-    objective: float
-    bound: float
-    n_vars: int
-    n_blocks: int
-    n_radiologists: int
-    seed: int
-
-    @property
-    def gap(self) -> Optional[float]:
-        if not self.objective:
-            return None
-        return abs(self.objective - self.bound) / max(1.0, abs(self.objective))
-
-
-@dataclass
-class PlanResult:
-    entrada: Entrada
-    week: dt.date
+class Config:
+    source: str
+    radiologists: dict
+    centres: dict
+    rules: list
     params: Params
-    radweeks: dict
+    absences: dict = field(default_factory=dict)      # clau -> {data: codi}
+    warnings: list = field(default_factory=list)
+    names: object = None
+
+    def absent_fraction(self, key: str, monday: dt.date) -> float:
+        """Part de la setmana laboral que el radiòleg no hi és (dl-dv)."""
+        ab = self.absences.get(key, {})
+        days = [monday + dt.timedelta(days=i) for i in range(5)]
+        return sum(1.0 if ab.get(d) in ('V', 'B', 'C', 'A') else 0.5 if ab.get(d) == 'M' else 0.0 for d in days) / 5
+
+    def absence_text(self, key: str, monday: dt.date) -> str:
+        ab = self.absences.get(key, {})
+        names = {'V': 'vacances', 'B': 'baixa', 'C': 'congrés/formació', 'A': 'absència', 'M': 'mig dia'}
+        days = sorted(d for d in ab if monday <= d <= monday + dt.timedelta(days=6) and ab[d] in names)
+        if not days:
+            return ''
+        kinds = {names[ab[d]] for d in days}
+        return f"{'/'.join(sorted(kinds))} {days[0]:%d/%m}" + (f"-{days[-1]:%d/%m}" if len(days) > 1 else '')
+
+
+@dataclass
+class Plan:
+    config: Config
+    weeks: list                       # dilluns
+    blocks: list
     assignments: list
     pendings: list
     warnings: list
-    stats: SolveStats
+    stats: list                       # [(dilluns, estat, segons)]
     generated_at: dt.datetime
-    validation: list = field(default_factory=list)
+    memory: object = None             # el que se sabia abans de la primera setmana
+    validated: bool = False           # revisat per Gestió TD
+    removed: list = field(default_factory=list)       # refs que Gestió TD ha tret (no les fa TD)
+    source: str = ''
 
-    @property
-    def blocks(self) -> list:
-        return self.entrada.blocks
+    def block(self, bid: str) -> Optional[Block]:
+        return next((b for b in self.blocks if b.id == bid), None)
 
     def blocks_by_id(self) -> dict:
-        return {b.id: b for b in self.entrada.blocks}
+        return {b.id: b for b in self.blocks}
 
-    def block(self, block_id: str) -> Optional[Block]:
-        return self.blocks_by_id().get(block_id)
+    def of_block(self) -> dict:
+        out = {}
+        for a in self.assignments:
+            out.setdefault(a.block_id, []).append(a)
+        return out
+
+    def week_load(self) -> dict:
+        """{(radiòleg, dilluns): càrrega}."""
+        bm = self.blocks_by_id()
+        out = {}
+        for a in self.assignments:
+            k = (a.rad, bm[a.block_id].week)
+            out[k] = out.get(k, 0.0) + a.load
+        return out
+
+
+__all__ = [n for n in dir() if not n.startswith('_')]
